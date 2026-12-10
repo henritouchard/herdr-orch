@@ -1,66 +1,94 @@
 # herdr-orch
 
-Un coordinateur Claude Code dans le terminal, qui délègue chaque tâche à un agent Claude Code dans son propre onglet [Herdr](https://github.com/ogulcancelik/herdr), et qui garde tout l'historique en fichiers Markdown pour ne pas saturer son contexte.
+Un coordinateur d'agents de code dans le terminal. Tu parles à une conversation principale, elle délègue chaque tâche à un agent dans son propre onglet [Herdr](https://github.com/ogulcancelik/herdr), et elle fait les récaps en lisant des fichiers Markdown plutôt qu'en gardant tout en contexte.
 
-## Installation
+Indépendant du modèle : Claude Code par défaut, Codex et Gemini CLI pris en charge avec journalisation complète, et n'importe quel agent reconnu par Herdr (OpenCode, Cursor, Amp...) en mode générique.
+
+## Setup
+
+**Une fois par machine**
 
 ```bash
 git clone git@github.com:henritouchard/herdr-orch.git ~/tools/herdr-orch
-~/tools/herdr-orch/install.sh        # lien ~/.local/bin/orch
+~/tools/herdr-orch/install.sh          # lien ~/.local/bin/orch
+orch hooks install codex               # seulement si tu utilises Codex
+orch hooks install gemini              # seulement si tu utilises Gemini
 ```
 
-Dépendances : `herdr`, `claude` (Claude Code ≥ 2.1), `jq`, `bash`.
+Dépendances : `herdr`, `jq`, `bash`, et la CLI de ton agent (`claude`, `codex`, `gemini`...).
 
-## Utilisation
-
-Depuis n'importe quel pane Herdr :
+**Une fois par projet**
 
 ```bash
-orch up            # ouvre l'onglet fixe « coord » avec le coordinateur
-orch up --resume   # idem, en reprenant la dernière conversation du coordinateur
+cd ~/code/mon-api
+orch init                              # nom = nom du dossier, backend claude
+orch init --name api --backend codex   # ou en choisissant
 ```
 
-Ensuite tu parles au coordinateur normalement. Il :
+Ça crée `.agents/orch/` à la racine du projet, l'ajoute à `.git/info/exclude` (ton `.gitignore` n'est pas touché), et enregistre le projet dans `~/.agents/orch-projects.json`.
 
-- crée un agent par nouvelle tâche (`orch spawn`), dans un onglet Herdr nommé comme l'agent, sans te faire changer d'onglet ;
-- renvoie vers un agent existant quand ta demande prolonge une tâche (`orch send`) ;
-- fait un récap en lisant le `summary.md` de l'agent, et ne fouille l'historique complet qu'en cas de besoin.
+**Au quotidien**
 
-Tu peux aller dans l'onglet d'un agent à tout moment (`orch focus <nom>` ou la barre latérale Herdr) et lui parler directement : c'est aussi journalisé.
+```bash
+orch up api            # de n'importe où : nouveau workspace Herdr « api » avec le coordinateur
+orch up                # depuis un pane Herdr dans le projet : onglet coord dans le workspace courant
+orch up --resume       # reprend la dernière conversation du coordinateur
+orch projects          # liste des projets
+```
+
+Ensuite tu parles au coordinateur. Il crée un agent par nouvelle tâche (`orch spawn`) dans un onglet en arrière-plan, renvoie vers un agent existant quand ta demande prolonge une tâche (`orch send`), et fait les récaps depuis `summary.md`. Tu peux aller dans l'onglet d'un agent quand tu veux (`orch focus <nom>`) et lui parler directement.
 
 ## Commandes
 
 | commande | effet |
 |---|---|
-| `orch up [--resume]` | onglet fixe du coordinateur |
-| `orch spawn <nom> [--cwd D] <txt\|->` | nouvel agent dans un nouvel onglet |
+| `orch init [dossier] [--name N] [--backend B]` | initialise un projet |
+| `orch projects` | projets enregistrés |
+| `orch up [projet] [--resume] [--backend B]` | coordinateur du projet |
+| `orch spawn <nom> [--cwd D] [--backend B] <txt\|->` | nouvel agent dans un nouvel onglet (cwd : racine du projet) |
 | `orch send <nom> <txt\|->` | message à un agent (rouvre l'onglet s'il a été fermé) |
-| `orch new <nom> [txt]` | même agent, nouvelle session Claude (contexte vierge) |
+| `orch new <nom> [txt]` | même agent, nouvelle session (contexte vierge) |
 | `orch focus <nom>` | aller sur l'onglet |
 | `orch list` / `orch topics` / `orch status` | index des agents / des sujets / état live |
 | `orch recap <nom> [--full]` | résumé + dernier échange (ou tout l'historique) |
 | `orch live <nom>` | écran actuel de l'agent |
-| `orch reopen <nom>` | rouvre un onglet fermé avec `claude --resume` |
+| `orch reopen <nom>` | rouvre un onglet fermé |
 | `orch done <nom>` | marque la tâche terminée |
+| `orch hooks <install\|uninstall\|status> [backend]` | hooks de journalisation globaux |
 
-## Fichiers (`$ORCH_HOME`, défaut `~/.orch`)
+## Fichiers (`<projet>/.agents/orch/`)
 
 ```
-index.md                         tableau des agents : statut, nb de sessions, but
+config.json                      nom, racine, backend par défaut
+index.md                         tableau des agents : backend, statut, nb de sessions, but
 topics.md                        index des sujets, par agent, avec lien vers la dernière session
 coord/                           le coordinateur, journalisé comme un agent
 agents/<nom>/
-  meta.json                      session courante, onglet, statut, liste des sessions
+  AGENTS.md                      consignes de l'agent
+  meta.json                      backend, session courante, onglet, statut, liste des sessions
   prompt.md                      demande initiale
   summary.md                     But / Sujets / Fait / En cours, tenu à jour par l'agent
-  sessions/<date>_<id8>.md       un fichier par session Claude : chaque prompt et réponse
-  settings.json                  hooks + permissions passés via --settings
-  system-prompt.md               consignes ajoutées via --append-system-prompt-file
+  sessions/<date>_<id8>.md       un fichier par session : chaque prompt et réponse
 ```
+
+## Backends
+
+| backend | consignes | journalisation | reprise après fermeture |
+|---|---|---|---|
+| `claude` | `--append-system-prompt-file` | hooks passés par `--settings`, rien dans `~/.claude` | `--resume <id>` |
+| `codex` | AGENTS.md lu au 1er prompt | hooks dans `~/.codex/hooks.json` (`orch hooks install codex`) | `codex resume <id>` |
+| `gemini` | AGENTS.md lu au 1er prompt | hooks BeforeAgent/AfterAgent dans `~/.gemini/settings.json` | `--resume <id>` |
+| autre kind Herdr | AGENTS.md lu au 1er prompt | repli : orch note le prompt qu'il envoie et capture l'écran quand l'agent a fini | nouvelle session qui relit `summary.md` |
+
+Les hooks globaux ne font rien hors d'un onglet lancé par `orch` (ils vérifient `ORCH_AGENT`), donc tes autres sessions ne sont pas touchées. Codex peut demander de faire confiance au hook la première fois.
+
+Limite du mode générique : ce que tu tapes directement dans l'onglet n'est pas journalisé, et la « réponse » est une capture d'écran brute.
+
+Ajouter un backend : un fichier `backends/<nom>.sh` qui définit `BACKEND_KIND`, `BACKEND_SETS_ID`, `BACKEND_INSTR`, `BACKEND_HOOKS` et la fonction `backend_args` (voir `claude.sh` et `codex.sh`).
 
 ## Comment ça marche
 
-- `orch` crée l'onglet avec `herdr tab create --env ORCH_AGENT=<nom>`, puis `herdr agent start <nom> --kind claude -- --settings … --session-id …`, puis `herdr agent prompt`.
-- Les hooks Claude Code `UserPromptSubmit` et `Stop` (`hooks/orch-hook`) écrivent prompt et réponse finale dans le fichier de session. Ils ne s'activent que si `ORCH_AGENT` est défini : tes autres sessions Claude ne sont pas touchées, et rien n'est écrit dans `~/.claude/settings.json`.
-- Chaque agent met à jour son `summary.md` (consigne dans son prompt système), y compris une section `## Sujets`. `orch index` (appelé par le hook) régénère `index.md` et `topics.md` à partir de ces fichiers, sans appel LLM.
-- Le coordinateur n'a en contexte que ses propres échanges : l'état des agents est lu à la demande sur disque.
+- `orch` crée l'onglet avec `herdr tab create --env ORCH_AGENT=<nom> --env ORCH_HOME=<projet>/.agents/orch`, démarre l'agent avec `herdr agent start <projet>-<nom> --kind <backend>`, puis envoie la demande avec `herdr agent prompt`. Les noms Herdr sont préfixés par le projet parce qu'ils doivent être uniques sur tout le serveur.
+- `hooks/orch-hook` reçoit les événements de chaque CLI (UserPromptSubmit/Stop ou BeforeAgent/AfterAgent) et écrit prompt et réponse dans le fichier de la session.
+- Chaque agent met à jour son `summary.md`, y compris la section `## Sujets`. `orch index` (appelé par le hook) régénère `index.md` et `topics.md` à partir de ces fichiers, sans appel LLM.
+- Le coordinateur ne garde en contexte que ses propres échanges : l'état des agents est lu à la demande sur disque.

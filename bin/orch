@@ -1,36 +1,77 @@
 #!/usr/bin/env bash
-# orch : coordinateur Claude Code + onglets Herdr.
+# orch : un coordinateur d'agents de code dans le terminal, un onglet Herdr par agent.
 #
-# - Le coordinateur et chaque agent sont des sessions Claude Code interactives,
-#   chacune dans son propre onglet Herdr.
-# - Tout l'état vit dans $ORCH_HOME (défaut ~/.orch) en .md / .json :
-#     index.md                      un tableau des agents (lu par le coordinateur)
-#     topics.md                     index global des sujets abordés, par agent et session
-#     coord/                        le coordinateur, journalisé comme un agent
-#     agents/<nom>/meta.json        état machine (session, onglet, statut)
-#     agents/<nom>/prompt.md        demande initiale
-#     agents/<nom>/summary.md       résumé + sujets, tenu à jour par l'agent lui-même
-#     agents/<nom>/sessions/*.md    un fichier par session Claude : prompts + réponses
+# Indépendant du modèle : chaque agent tourne avec un backend (claude, codex, gemini,
+# ou n'importe quel agent reconnu par Herdr). Voir backends/*.sh.
+#
+# Multi-projets : `orch init` dans la racine d'un projet crée <projet>/.agents/orch/ et
+# l'enregistre dans ~/.agents/orch-projects.json. orch trouve le projet en remontant
+# depuis le dossier courant (ou via ORCH_HOME), et `orch up <projet>` marche de partout.
+#
+# Tout l'état d'un projet vit dans <projet>/.agents/orch/ en .md / .json :
+#   config.json                   nom du projet, racine, backend par défaut
+#   index.md                      tableau des agents (lu par le coordinateur)
+#   topics.md                     index global des sujets, par agent, avec lien vers la session
+#   coord/                        le coordinateur, journalisé comme un agent
+#   agents/<nom>/AGENTS.md        consignes de l'agent (format neutre)
+#   agents/<nom>/meta.json        backend, session courante, onglet, statut
+#   agents/<nom>/prompt.md        demande initiale
+#   agents/<nom>/summary.md       But / Sujets / Fait / En cours, tenu par l'agent
+#   agents/<nom>/sessions/*.md    un fichier par session : prompts + réponses
 set -euo pipefail
 
-ORCH_HOME="${ORCH_HOME:-$HOME/.orch}"
 ORCH_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
-AGENTS="$ORCH_HOME/agents"
+REGISTRY="${ORCH_REGISTRY:-$HOME/.agents/orch-projects.json}"
 COORD=coord
-mkdir -p "$AGENTS"
+HOOK="$ORCH_ROOT/hooks/orch-hook"
 
 die() { echo "orch: $*" >&2; exit 1; }
+
+# --- projet --------------------------------------------------------------------
+
+find_home() { # remonte depuis $PWD jusqu'à trouver .agents/orch/config.json
+  local d="$PWD"
+  while :; do
+    [ -f "$d/.agents/orch/config.json" ] && { echo "$d/.agents/orch"; return 0; }
+    [ "$d" = / ] && return 1
+    d="$(dirname "$d")"
+  done
+}
+
+registry_get() { [ -f "$REGISTRY" ] && jq -r --arg n "$1" '.[$n] // empty' "$REGISTRY" || true; }
+
+# Charge le projet : ORCH_HOME (env) > projet du dossier courant. $1 = nom de projet optionnel.
+load_project() {
+  if [ -n "${1:-}" ]; then
+    local root; root="$(registry_get "$1")"
+    [ -n "$root" ] || die "projet inconnu : $1 (orch projects pour la liste)"
+    ORCH_HOME="$root/.agents/orch"
+  elif [ -z "${ORCH_HOME:-}" ]; then
+    ORCH_HOME="$(find_home)" || die "pas de projet orch ici. Lance « orch init » à la racine du projet, ou « orch up <projet> »."
+  fi
+  [ -f "$ORCH_HOME/config.json" ] || die "$ORCH_HOME/config.json introuvable (orch init ?)"
+  PROJ="$(jq -r .name "$ORCH_HOME/config.json")"
+  PROJ_ROOT="$(jq -r .root "$ORCH_HOME/config.json")"
+  ORCH_BACKEND="${ORCH_BACKEND:-$(jq -r '.backend // "claude"' "$ORCH_HOME/config.json")}"
+  AGENTS="$ORCH_HOME/agents"
+  export ORCH_HOME
+  mkdir -p "$AGENTS"
+}
+
+# Les noms d'agents Herdr sont uniques sur tout le serveur : on préfixe par le projet.
+hname() { echo "$PROJ-$1"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "commande manquante : $1"; }
 now() { date '+%Y-%m-%d %H:%M'; }
 
 valid_name() {
-  [[ "$1" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || die "nom invalide '$1' (format : [a-z][a-z0-9_-]{0,31})"
+  [[ "$1" =~ ^[a-z][a-z0-9_-]{0,18}$ ]] || die "nom invalide '$1' (format : [a-z][a-z0-9_-], 19 caractères max)"
   [ "$1" != "$COORD" ] || die "'$COORD' est réservé au coordinateur"
 }
 
 agent_dir() { if [ "$1" = "$COORD" ]; then echo "$ORCH_HOME/$COORD"; else echo "$AGENTS/$1"; fi; }
 meta() { echo "$(agent_dir "$1")/meta.json"; }
 exists() { [ -f "$(meta "$1")" ]; }
+mget() { jq -r "$2 // empty" "$(meta "$1")"; }
 
 meta_set() { # meta_set <name> <jq filter> [jq args...]
   local f tmp; f="$(meta "$1")"; shift
@@ -42,24 +83,38 @@ uuid() {
   else cat /proc/sys/kernel/random/uuid; fi
 }
 
-# Extrait la section "## Sujets" d'un summary.md : une ligne "- sujet" par sujet.
-topics_of() {
+# Charge un backend : backends/<nom>.sh, sinon backend générique avec --kind <nom>.
+load_backend() {
+  local b="$1"
+  unset -f backend_prepare backend_args 2>/dev/null || true
+  BACKEND_HOOK_FILE=""; BACKEND_HOOK_EVENTS=()
+  if [ -f "$ORCH_ROOT/backends/$b.sh" ] && [ "$b" != generic ]; then
+    # shellcheck source=/dev/null
+    source "$ORCH_ROOT/backends/$b.sh"
+  else
+    ORCH_KIND="$b"; source "$ORCH_ROOT/backends/generic.sh"
+  fi
+  BACKEND_NAME="$b"
+}
+
+# --- index ---------------------------------------------------------------------
+
+topics_of() { # section "## Sujets" d'un summary.md, une ligne par sujet
   awk '/^## /{on = ($0 ~ /^## Sujets/)} on && /^[-*] /{sub(/^[-*] +/, ""); print}' "$1" 2>/dev/null || true
 }
 
-# Régénère index.md et topics.md à partir des fichiers des agents (aucun appel LLM).
-cmd_index() {
+cmd_index() { # régénère index.md et topics.md (aucun appel LLM)
   local tmp; tmp="$(mktemp)"
   {
     echo "# Agents"
     echo
-    echo "| agent | statut | maj | sessions | but |"
-    echo "|---|---|---|---|---|"
+    echo "| agent | backend | statut | maj | sessions | but |"
+    echo "|---|---|---|---|---|---|"
     for m in "$AGENTS"/*/meta.json; do
       [ -e "$m" ] || continue
-      local n=$(jq -r .name "$m")
-      local ns=$(ls "$AGENTS/$n/sessions" 2>/dev/null | wc -l | tr -d ' ')
-      jq -r --arg ns "$ns" '"| \(.name) | \(.status) | \(.updated) | \($ns) | \(.goal|gsub("\n";" ")|.[0:90]) |"' "$m"
+      local n ns; n="$(jq -r .name "$m")"
+      ns="$(ls "$AGENTS/$n/sessions" 2>/dev/null | wc -l | tr -d ' ')"
+      jq -r --arg ns "$ns" '"| \(.name) | \(.backend) | \(.status) | \(.updated) | \($ns) | \(.goal|gsub("\n";" ")|.[0:90]) |"' "$m"
     done
     echo
     echo "Détails : agents/<nom>/summary.md, puis agents/<nom>/sessions/*.md si besoin. Sujets : topics.md"
@@ -73,132 +128,226 @@ cmd_index() {
     echo "Généré depuis la section « ## Sujets » de chaque summary.md. Ne pas éditer à la main."
     for d in "$ORCH_HOME/$COORD" "$AGENTS"/*; do
       [ -f "$d/meta.json" ] || continue
-      local n=$(jq -r .name "$d/meta.json")
-      local last=$(ls -1 "$d/sessions" 2>/dev/null | tail -1)
-      local rel=${d#"$ORCH_HOME"/}
+      local n last rel t
+      n="$(jq -r .name "$d/meta.json")"
+      last="$(ls -1 "$d/sessions" 2>/dev/null | tail -1)"
+      rel="${d#"$ORCH_HOME"/}"
       echo
       echo "## $n  ($(jq -r .status "$d/meta.json"))"
       echo
       [ -n "$last" ] && echo "Dernière session : [$last]($rel/sessions/$last)"
-      local t; t="$(topics_of "$d/summary.md")"
+      t="$(topics_of "$d/summary.md")"
       if [ -n "$t" ]; then sed 's/^/- /' <<<"$t"; else echo "- (aucun sujet noté)"; fi
     done
   } >"$tmp"
   mv "$tmp" "$ORCH_HOME/topics.md"
 }
 
+# --- création / lancement ------------------------------------------------------
+
 render() { # render <template> <name> <dir>
   sed -e "s|{{NAME}}|$2|g" -e "s|{{DIR}}|$3|g" -e "s|{{ORCH_HOME}}|$ORCH_HOME|g" "$ORCH_ROOT/prompts/$1"
 }
 
-write_settings() { # <name> <dir> : hooks de journalisation + droits sur son dossier
-  local name="$1" dir="$2"
-  jq -n --arg hook "$ORCH_ROOT/hooks/orch-hook" --arg dir "$dir" --arg home "$ORCH_HOME" --arg coord "$([ "$name" = "$COORD" ] && echo 1)" '{
-    hooks: {
-      UserPromptSubmit: [{hooks: [{type: "command", command: $hook}]}],
-      Stop:             [{hooks: [{type: "command", command: $hook}]}]
-    },
-    permissions: { allow: (
-      ["Read(/" + $dir + "/**)", "Edit(/" + $dir + "/**)", "Write(/" + $dir + "/**)"]
-      + (if $coord == "1" then ["Read(/" + $home + "/**)", "Bash(orch:*)"] else [] end)
-    ) }
-  }' >"$dir/settings.json"
-}
-
-init_agent() { # <name> <cwd> <goal>
+init_agent() { # <name> <cwd> <goal> <backend>
   local name="$1" dir; dir="$(agent_dir "$1")"
   mkdir -p "$dir/sessions"
-  jq -n --arg n "$name" --arg c "$2" --arg g "$3" --arg t "$(now)" \
-    '{name:$n, cwd:$c, goal:$g, status:"starting", session_id:null, sessions:[], created:$t, updated:$t}' >"$dir/meta.json"
+  jq -n --arg n "$name" --arg c "$2" --arg g "$3" --arg b "$4" --arg t "$(now)" \
+    '{name:$n, backend:$b, cwd:$c, goal:$g, status:"starting", session_id:null, sessions:[], created:$t, updated:$t}' >"$dir/meta.json"
   [ -f "$dir/summary.md" ] || printf '# %s\n\n## But\n\n%s\n\n## Sujets\n\n## Fait\n\n## En cours / questions\n' "$name" "$3" >"$dir/summary.md"
-  write_settings "$name" "$dir"
 }
 
-# Crée un onglet Herdr et y démarre claude avec les hooks. Arguments claude en plus après <focus>.
-open_tab() { # <name> <cwd> <focus:0|1> [claude args...]
-  local name="$1" cwd="$2" focus="$3"; shift 3
+# Consignes en AGENTS.md (neutre). Le coordinateur tourne dans son dossier : Codex, OpenCode...
+# lisent AGENTS.md nativement, GEMINI.md est un lien pour Gemini, Claude le reçoit par flag.
+write_instructions() { # <name>
+  local name="$1" dir; dir="$(agent_dir "$1")"
+  if [ "$name" = "$COORD" ]; then
+    render coord.AGENTS.md "$name" "$dir" >"$dir/AGENTS.md"
+    ln -sf AGENTS.md "$dir/GEMINI.md"
+  else
+    render agent.AGENTS.md "$name" "$dir" >"$dir/AGENTS.md"
+  fi
+}
+
+check_hooks() {
+  [ "$BACKEND_HOOKS" = global ] || return 0
+  grep -qF "$HOOK" "$BACKEND_HOOK_FILE" 2>/dev/null ||
+    echo "orch: hooks $BACKEND_NAME absents de $BACKEND_HOOK_FILE → les échanges ne seront pas journalisés. Lance : orch hooks install $BACKEND_NAME" >&2
+}
+
+# Ouvre un onglet Herdr et y démarre l'agent.
+open_tab() { # <name> <cwd> <focus:0|1> <new|resume> [session-id]
+  local name="$1" cwd="$2" focus="$3" mode="$4" sid="${5:-}"
   need herdr; need jq
   [ "${HERDR_ENV:-}" = 1 ] || die "à lancer depuis un pane Herdr (HERDR_ENV=1 absent)"
   local dir ws="${HERDR_WORKSPACE_ID:-}"; dir="$(agent_dir "$name")"
-  local args=(tab create --cwd "$cwd" --label "$name" --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")
-  [ "$focus" = 1 ] && args+=(--focus) || args+=(--no-focus)
-  [ -n "$ws" ] && args+=(--workspace "$ws")
+  load_backend "$(mget "$name" .backend)"
+  write_instructions "$name"
+  backend_prepare "$name" "$dir"
+  check_hooks
+
+  # Sans hooks, orch ouvre lui-même un fichier de session par onglet.
+  if [ "$BACKEND_HOOKS" = none ]; then sid="$(uuid)"; mode=new; fi
+  [ -n "$sid" ] && meta_set "$name" '.session_id=$s' --arg s "$sid"
+
   local res pane
-  res="$(herdr "${args[@]}")"
+  if [ -n "${ORCH_NEW_WS:-}" ]; then
+    # Nouveau workspace Herdr pour le projet : son premier pane accueille l'agent.
+    res="$(herdr workspace create --cwd "$cwd" --label "$PROJ" --focus --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")"
+    ws="$(jq -r '.result.workspace.workspace_id // empty' <<<"$res")"
+  else
+    local args=(tab create --cwd "$cwd" --label "$name" --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")
+    if [ "$focus" = 1 ]; then args+=(--focus); else args+=(--no-focus); fi
+    [ -n "$ws" ] && args+=(--workspace "$ws")
+    res="$(herdr "${args[@]}")"
+  fi
   pane="$(jq -r '.result.root_pane.pane_id // empty' <<<"$res")"
-  [ -n "$pane" ] || die "herdr tab create n'a pas renvoyé de pane : $res"
+  [ -n "$pane" ] || die "herdr n'a pas renvoyé de pane : $res"
   meta_set "$name" '.pane=$p | .workspace=$w | .tab=($r.result.tab.tab_id // $r.result.tab.id // null)' \
     --arg p "$pane" --arg w "$ws" --argjson r "$res"
-  [ "${1:-}" = --session-id ] && meta_set "$name" '.session_id=$s' --arg s "$2"
-  local tpl=agent.md; [ "$name" = "$COORD" ] && tpl=coordinator.md
-  render "$tpl" "$name" "$dir" >"$dir/system-prompt.md"
-  # Fichiers plutôt que texte inline : herdr tape la commande dans le shell (limite de ligne macOS).
-  herdr agent start "$name" --kind claude --pane "$pane" -- \
-    --settings "$dir/settings.json" --add-dir "$dir" -n "$name" \
-    --append-system-prompt-file "$dir/system-prompt.md" "$@" >/dev/null
+
+  BARGS=(); backend_args "$mode" "$name" "$dir" "$sid"
+  herdr agent start "$(hname "$name")" --kind "$BACKEND_KIND" --pane "$pane" -- "${BARGS[@]}" >/dev/null
 }
 
-live() { herdr agent get "$1" >/dev/null 2>&1; }
+# Journalisation de repli (backend sans hooks) : réutilise orch-hook avec un événement synthétique.
+fallback_log() { # <name> <event> <text>
+  local sid; sid="$(mget "$1" .session_id)"
+  jq -n --arg e "$2" --arg s "$sid" --arg t "$3" --arg c "$(mget "$1" .cwd)" \
+    '{hook_event_name:$e, session_id:$s, cwd:$c} + (if $e=="UserPromptSubmit" then {prompt:$t} else {last_assistant_message:$t} end)' |
+    ORCH_AGENT="$1" "$HOOK"
+}
 
-# --- commandes ---------------------------------------------------------------
+fallback_capture() { # en arrière-plan : attend la fin du tour puis capture l'écran
+  ORCH_AGENT="$1" HNAME="$(hname "$1")" nohup bash -c '
+    herdr agent wait "$HNAME" --timeout 7200000 >/dev/null 2>&1 || exit 0
+    screen="$(herdr agent read "$HNAME" --source recent-unwrapped --lines 150 2>/dev/null)"
+    "$0" _fallback_stop "$ORCH_AGENT" "(capture écran Herdr)
+\`\`\`
+$screen
+\`\`\`"' "$ORCH_ROOT/bin/orch" >/dev/null 2>&1 &
+}
 
-cmd_up() { # up [--resume] : ouvre (ou rejoint) l'onglet fixe du coordinateur
-  if live "$COORD"; then herdr agent focus "$COORD" >/dev/null; echo "coordinateur déjà ouvert"; return; fi
-  exists "$COORD" || init_agent "$COORD" "$ORCH_HOME" "Coordonner les agents"
-  write_settings "$COORD" "$(agent_dir "$COORD")"
-  cmd_index
-  if [ "${1:-}" = --resume ] && [ "$(jq -r '.session_id // empty' "$(meta "$COORD")")" ]; then
-    open_tab "$COORD" "$ORCH_HOME" 1 --resume "$(jq -r .session_id "$(meta "$COORD")")"
-  else
-    open_tab "$COORD" "$ORCH_HOME" 1 --session-id "$(uuid)"
+# Envoie un prompt ; préfixe les consignes si le backend ne les lit pas nativement.
+send_prompt() { # <name> <text> [first:0|1]
+  local name="$1" text="$2" first="${3:-0}"
+  load_backend "$(mget "$name" .backend)"
+  local full="$text"
+  if [ "$first" = 1 ] && [ "$BACKEND_INSTR" = prompt ]; then
+    full="Avant tout, lis et applique les consignes de $(agent_dir "$name")/AGENTS.md.
+
+$text"
   fi
-  echo "coordinateur ouvert dans l'onglet '$COORD'"
+  if [ "$BACKEND_HOOKS" = none ]; then fallback_log "$name" UserPromptSubmit "$text"; fi
+  herdr agent prompt "$(hname "$name")" "$full" >/dev/null
+  if [ "$BACKEND_HOOKS" = none ]; then fallback_capture "$name"; fi
 }
 
-cmd_spawn() { # spawn <name> [--cwd DIR] <prompt...|->
+live() { herdr agent get "$(hname "$1")" >/dev/null 2>&1; }
+
+read_text() { if [ "${1:-}" = - ] || [ $# -eq 0 ]; then cat; else echo "$*"; fi; }
+
+# --- commandes -----------------------------------------------------------------
+
+cmd_up() { # up [projet] [--resume] [--backend B] [--new-ws] : coordinateur du projet
+  local resume=0 backend="" proj=""
+  ORCH_NEW_WS=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --resume) resume=1; shift ;;
+    --backend) backend="$2"; shift 2 ;;
+    --new-ws) ORCH_NEW_WS=1; shift ;;
+    -*) die "option inconnue : $1" ;;
+    *) proj="$1"; shift ;;
+  esac; done
+  # « orch up <projet> » depuis n'importe où : nouveau workspace Herdr dédié au projet.
+  # « orch up » dans le projet : onglet coord dans le workspace courant.
+  if [ -n "$proj" ]; then unset ORCH_HOME; load_project "$proj"; ORCH_NEW_WS=1; else load_project; fi
+  if live "$COORD"; then herdr agent focus "$(hname "$COORD")" >/dev/null; echo "coordinateur de '$PROJ' déjà ouvert"; return; fi
+  exists "$COORD" || init_agent "$COORD" "$(agent_dir "$COORD")" "Coordonner les agents" "${backend:-$ORCH_BACKEND}"
+  [ -n "$backend" ] && meta_set "$COORD" '.backend=$b' --arg b "$backend"
+  cmd_index
+  load_backend "$(mget "$COORD" .backend)"
+  local sid; sid="$(mget "$COORD" .session_id)"
+  if [ "$resume" = 1 ] && [ -n "$sid" ] && [ "$BACKEND_HOOKS" != none ]; then
+    open_tab "$COORD" "$(agent_dir "$COORD")" 1 resume "$sid"
+  elif [ "$BACKEND_SETS_ID" = 1 ]; then
+    open_tab "$COORD" "$(agent_dir "$COORD")" 1 new "$(uuid)"
+  else
+    open_tab "$COORD" "$(agent_dir "$COORD")" 1 new
+  fi
+  echo "coordinateur de '$PROJ' ($(mget "$COORD" .backend)) ouvert"
+}
+
+cmd_spawn() { # spawn <name> [--cwd DIR] [--backend B] <prompt...|->
   local name="${1:-}"; shift || true
-  [ -n "$name" ] || die "usage : orch spawn <nom> [--cwd DIR] <demande | ->"
+  [ -n "$name" ] || die "usage : orch spawn <nom> [--cwd DIR] [--backend B] <demande | ->"
   valid_name "$name"
-  local cwd="$PWD"
-  if [ "${1:-}" = --cwd ]; then cwd="$(cd "$2" && pwd)"; shift 2; fi
-  local prompt
-  if [ "${1:-}" = - ] || [ $# -eq 0 ]; then prompt="$(cat)"; else prompt="$*"; fi
+  local cwd="$PROJ_ROOT" backend="$ORCH_BACKEND"
+  while [ $# -gt 0 ]; do case "$1" in
+    --cwd) cwd="$(cd "$2" && pwd)"; shift 2 ;;
+    --backend) backend="$2"; shift 2 ;;
+    *) break ;;
+  esac; done
+  local prompt; prompt="$(read_text "$@")"
   [ -n "$prompt" ] || die "demande vide"
   exists "$name" && die "l'agent '$name' existe déjà (orch send / orch reopen)"
 
-  init_agent "$name" "$cwd" "$prompt"
-  local dir; dir="$(agent_dir "$name")"
-  printf '# %s\n\nCréé : %s\ncwd : %s\n\n## Demande\n\n%s\n' "$name" "$(now)" "$cwd" "$prompt" >"$dir/prompt.md"
+  init_agent "$name" "$cwd" "$prompt" "$backend"
+  printf '# %s\n\nCréé : %s\nBackend : %s\ncwd : %s\n\n## Demande\n\n%s\n' \
+    "$name" "$(now)" "$backend" "$cwd" "$prompt" >"$(agent_dir "$name")/prompt.md"
   cmd_index
-  open_tab "$name" "$cwd" 0 --session-id "$(uuid)"
-  herdr agent prompt "$name" "$prompt" >/dev/null
-  echo "agent '$name' lancé dans un onglet Herdr. Y aller : orch focus $name"
+  load_backend "$backend"
+  if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
+  send_prompt "$name" "$prompt" 1
+  echo "agent '$name' ($backend) lancé dans un onglet Herdr. Y aller : orch focus $name"
 }
 
 cmd_send() { # send <name> <texte...|->
   local name="${1:-}"; shift || true
   exists "$name" || die "agent inconnu : $name"
-  local text; if [ "${1:-}" = - ] || [ $# -eq 0 ]; then text="$(cat)"; else text="$*"; fi
-  live "$name" || { echo "orch: l'onglet de '$name' est fermé, je le rouvre" >&2; cmd_reopen "$name"; }
-  herdr agent prompt "$name" "$text" >/dev/null
+  local text; text="$(read_text "$@")"
+  local first=0
+  if ! live "$name"; then
+    echo "orch: l'onglet de '$name' est fermé, je le rouvre" >&2
+    reopen "$name"; first="$REOPEN_FRESH"
+  fi
+  send_prompt "$name" "$text" "$first"
   echo "envoyé à '$name'"
 }
 
-cmd_new_session() { # new <name> <texte...> : même agent, nouvelle session Claude (contexte vierge)
-  local name="${1:-}"; shift || true
-  exists "$name" || die "agent inconnu : $name"
-  live "$name" && die "'$name' tourne encore : ferme son onglet (/exit) avant une nouvelle session"
-  open_tab "$name" "$(jq -r .cwd "$(meta "$name")")" 0 --session-id "$(uuid)"
-  [ $# -gt 0 ] && herdr agent prompt "$name" "$*" >/dev/null
-  echo "nouvelle session pour '$name'"
+# Rouvre un onglet fermé. Reprend la session si le backend sait le faire, sinon repart à neuf.
+REOPEN_FRESH=0
+reopen() {
+  local name="$1" sid cwd; sid="$(mget "$name" .session_id)"; cwd="$(mget "$name" .cwd)"
+  load_backend "$(mget "$name" .backend)"
+  if [ -n "$sid" ] && [ "$BACKEND_HOOKS" != none ]; then
+    open_tab "$name" "$cwd" 0 resume "$sid"; REOPEN_FRESH=0
+  else
+    if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
+    REOPEN_FRESH=1
+  fi
 }
 
-cmd_reopen() { # rouvre un onglet fermé en reprenant la dernière session Claude
+cmd_reopen() {
   local name="$1"; exists "$name" || die "agent inconnu : $name"
   live "$name" && { echo "'$name' est déjà ouvert"; return; }
-  local sid; sid="$(jq -r '.session_id // empty' "$(meta "$name")")"
-  [ -n "$sid" ] || die "aucune session connue pour '$name'"
-  open_tab "$name" "$(jq -r .cwd "$(meta "$name")")" 0 --resume "$sid"
+  reopen "$name"
+  if [ "$REOPEN_FRESH" = 1 ]; then
+    send_prompt "$name" "Reprise d'une tâche : lis $(agent_dir "$name")/summary.md puis attends mes instructions." 1
+  fi
+  echo "'$name' rouvert"
+}
+
+cmd_new_session() { # new <name> [texte] : même agent, contexte vierge
+  local name="${1:-}"; shift || true
+  exists "$name" || die "agent inconnu : $name"
+  live "$name" && die "'$name' tourne encore : ferme son onglet avant une nouvelle session"
+  load_backend "$(mget "$name" .backend)"
+  local cwd; cwd="$(mget "$name" .cwd)"
+  if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
+  local text="${*:-Nouvelle session : lis $(agent_dir "$name")/summary.md puis attends mes instructions.}"
+  send_prompt "$name" "$text" 1
+  echo "nouvelle session pour '$name'"
 }
 
 cmd_recap() { # recap <name> [--full]
@@ -216,14 +365,13 @@ cmd_recap() { # recap <name> [--full]
   fi
 }
 
-cmd_status() { # statut live herdr + statut journalisé
+cmd_status() {
   cmd_index
   for m in "$AGENTS"/*/meta.json; do
     [ -e "$m" ] || continue
-    local n; n="$(jq -r .name "$m")"
-    local s="fermé"
-    live "$n" && s="$(herdr agent get "$n" | jq -r '.result.agent.status // .result.status // "?"')"
-    printf '%-20s %-10s %s\n' "$n" "$s" "$(jq -r .status "$m")"
+    local n s="fermé"; n="$(jq -r .name "$m")"
+    live "$n" && s="$(herdr agent get "$(hname "$n")" | jq -r '.result.agent.status // .result.status // "?"')"
+    printf '%-20s %-8s %-10s %s\n' "$n" "$(jq -r .backend "$m")" "$s" "$(jq -r .status "$m")"
   done
 }
 
@@ -232,40 +380,132 @@ cmd_done() {
   meta_set "$1" '.status="done" | .updated=$t' --arg t "$(now)"; cmd_index; echo "'$1' marqué terminé"
 }
 
+# Installe / vérifie le hook orch dans la config globale d'une CLI (backends « global »).
+# Le hook ne fait rien hors d'un onglet orch (ORCH_AGENT absent).
+cmd_hooks() { # hooks <install|uninstall|status> [backend]
+  local action="${1:-status}" b="${2:-}"
+  local list=(); if [ -n "$b" ]; then list=("$b"); else list=(claude codex gemini); fi
+  for b in "${list[@]}"; do
+    load_backend "$b"
+    if [ "$BACKEND_HOOKS" != global ]; then
+      if [ "$BACKEND_HOOKS" = native ]; then echo "$b : hooks passés au lancement, rien à installer"
+      else echo "$b : pas de hooks, journalisation de repli par capture d'écran"; fi
+      continue
+    fi
+    local f="$BACKEND_HOOK_FILE"
+    case "$action" in
+      status) if grep -qF "$HOOK" "$f" 2>/dev/null; then echo "$b : installé ($f)"; else echo "$b : absent ($f)"; fi ;;
+      install|uninstall)
+        mkdir -p "$(dirname "$f")"; [ -s "$f" ] || echo '{}' >"$f"
+        cp "$f" "$f.orch-bak"
+        local tmp evs; tmp="$(mktemp)"
+        evs="$(printf '%s\n' "${BACKEND_HOOK_EVENTS[@]}" | jq -R . | jq -s .)"
+        jq --arg hook "$HOOK" --argjson evs "$evs" --arg act "$action" '
+          reduce $evs[] as $e (.;
+            .hooks[$e] = ((.hooks[$e] // []) | map(select(any(.hooks[]?; .command == $hook) | not)))
+            | if $act == "install" then .hooks[$e] += [{hooks: [{type: "command", command: $hook}]}] else . end)' \
+          "$f" >"$tmp" && mv "$tmp" "$f"
+        echo "$b : $action ok ($f, sauvegarde $f.orch-bak)" ;;
+      *) die "usage : orch hooks <install|uninstall|status> [backend]" ;;
+    esac
+  done
+}
+
+cmd_init() { # init [dossier] [--name N] [--backend B]
+  local root="$PWD" name="" backend="claude"
+  while [ $# -gt 0 ]; do case "$1" in
+    --name) name="$2"; shift 2 ;;
+    --backend) backend="$2"; shift 2 ;;
+    -*) die "option inconnue : $1" ;;
+    *) root="$(cd "$1" && pwd)"; shift ;;
+  esac; done
+  [ -n "$name" ] || name="$(basename "$root" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9-]/-/g' -e 's/^[^a-z]*//' | cut -c1-12 | sed 's/-*$//')"
+  [[ "$name" =~ ^[a-z][a-z0-9-]{0,11}$ ]] || die "nom de projet invalide '$name' (--name, [a-z][a-z0-9-], 12 caractères max)"
+  local other; other="$(registry_get "$name")"
+  [ -z "$other" ] || [ "$other" = "$root" ] || die "nom '$name' déjà pris par $other (choisis --name)"
+
+  local home="$root/.agents/orch"
+  mkdir -p "$home/agents"
+  if [ -f "$home/config.json" ]; then
+    echo "projet déjà initialisé : $home"
+  else
+    jq -n --arg n "$name" --arg r "$root" --arg b "$backend" '{name:$n, root:$r, backend:$b}' >"$home/config.json"
+    echo "projet '$name' initialisé : $home (backend $backend)"
+  fi
+  mkdir -p "$(dirname "$REGISTRY")"; [ -s "$REGISTRY" ] || echo '{}' >"$REGISTRY"
+  local tmp; tmp="$(mktemp)"
+  jq --arg n "$name" --arg r "$root" '.[$n]=$r' "$REGISTRY" >"$tmp" && mv "$tmp" "$REGISTRY"
+
+  # L'historique des agents reste local : exclu de git sans toucher au .gitignore du projet.
+  if git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    local ex; ex="$(git -C "$root" rev-parse --git-path info/exclude)"
+    case "$ex" in /*) ;; *) ex="$root/$ex" ;; esac
+    mkdir -p "$(dirname "$ex")"
+    grep -qxF '.agents/orch/' "$ex" 2>/dev/null || echo '.agents/orch/' >>"$ex"
+  fi
+  ORCH_HOME="$home"; load_project
+  cmd_index
+  load_backend "$backend"; check_hooks
+  echo "ensuite : « orch up » depuis un pane Herdr dans ce projet, ou « orch up $name » de n'importe où"
+}
+
+cmd_projects() {
+  [ -s "$REGISTRY" ] || { echo "aucun projet (orch init)"; return; }
+  jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$REGISTRY" | while IFS=$'\t' read -r n r; do
+    local st="ok"; [ -f "$r/.agents/orch/config.json" ] || st="introuvable"
+    local na=0; [ -d "$r/.agents/orch/agents" ] && na="$(ls "$r/.agents/orch/agents" | wc -l | tr -d ' ')"
+    printf '%-14s %-4s agents  %-12s %s\n' "$n" "$na" "$st" "$r"
+  done
+}
+
 usage() {
   cat <<EOF
-orch : coordinateur Claude Code + onglets Herdr   (état : $ORCH_HOME)
+orch : coordinateur d'agents + onglets Herdr
 
-  orch up [--resume]                  ouvre l'onglet fixe du coordinateur
-  orch spawn <nom> [--cwd D] <txt|->  nouvel agent dans un onglet Herdr
-  orch send <nom> <txt|->             message à un agent (rouvre son onglet si fermé)
-  orch focus <nom>                    bascule sur l'onglet de l'agent
-  orch list                           index des agents (index.md)
-  orch topics                         index des sujets (topics.md)
-  orch status                         état live (herdr) + état journalisé
-  orch recap <nom> [--full]           résumé + dernier échange (ou tout)
-  orch live <nom> [lignes]            écran actuel de l'agent
-  orch reopen <nom>                   rouvre un onglet fermé (claude --resume)
-  orch new <nom> [txt]                nouvelle session (contexte vierge) pour un agent
-  orch done <nom>                     marque l'agent comme terminé
+Setup
+  orch init [dossier] [--name N] [--backend B]      initialise un projet (.agents/orch/)
+  orch projects                                     projets enregistrés
+  orch hooks <install|uninstall|status> [B]         hooks de journalisation (codex, gemini)
+
+Dans un projet (ou avec ORCH_HOME)
+  orch up [projet] [--resume] [--backend B]         coordinateur (avec projet : nouveau workspace Herdr)
+  orch spawn <nom> [--cwd D] [--backend B] <txt|->  nouvel agent dans un onglet Herdr (cwd : racine du projet)
+  orch send <nom> <txt|->                           message à un agent (rouvre l'onglet si fermé)
+  orch focus <nom>                                  bascule sur l'onglet de l'agent
+  orch list | topics | status                       index des agents / des sujets / état live
+  orch recap <nom> [--full]                         résumé + dernier échange (ou tout)
+  orch live <nom> [lignes]                          écran actuel de l'agent
+  orch reopen <nom>                                 rouvre un onglet fermé (reprend la session si possible)
+  orch new <nom> [txt]                              nouvelle session (contexte vierge)
+  orch done <nom>                                   marque l'agent comme terminé
+
+Backends : claude, codex, gemini, ou tout --kind Herdr (opencode, cursor, amp...) en mode générique.
 EOF
 }
 
 sub="${1:-help}"; shift || true
 case "$sub" in
+  init|projects|hooks|up|help|-h|--help) ;;
+  *) load_project ;;
+esac
+case "$sub" in
+  init) cmd_init "$@" ;;
+  projects) cmd_projects ;;
   up) cmd_up "$@" ;;
   spawn) cmd_spawn "$@" ;;
   send) cmd_send "$@" ;;
   new) cmd_new_session "$@" ;;
-  focus) herdr agent focus "${1:?nom}" >/dev/null || die "onglet introuvable (orch reopen $1)" ;;
+  focus) herdr agent focus "$(hname "${1:?nom}")" >/dev/null || die "onglet introuvable (orch reopen $1)" ;;
   list|ls) cmd_index; cat "$ORCH_HOME/index.md" ;;
   topics) cmd_index; cat "$ORCH_HOME/topics.md" ;;
   index) cmd_index ;;
   status) cmd_status ;;
   recap) cmd_recap "${1:?nom}" "${2:-}" ;;
-  live) herdr agent read "${1:?nom}" --source recent-unwrapped --lines "${2:-60}" ;;
+  live) herdr agent read "$(hname "${1:?nom}")" --source recent-unwrapped --lines "${2:-60}" ;;
   reopen) cmd_reopen "${1:?nom}" ;;
   done) cmd_done "${1:?nom}" ;;
+  hooks) cmd_hooks "$@" ;;
+  _fallback_stop) fallback_log "$1" Stop "$2" ;;
   help|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac

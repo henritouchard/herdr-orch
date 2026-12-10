@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Hook Claude Code (UserPromptSubmit + Stop) pour orch.
+# Hook de journalisation orch, commun à toutes les CLI :
+#   Claude Code / Codex : UserPromptSubmit (prompt) + Stop (last_assistant_message)
+#   Gemini CLI          : BeforeAgent (prompt)      + AfterAgent (prompt_response)
 # Inactif si ORCH_AGENT n'est pas défini (variable posée par orch sur l'onglet Herdr).
 # Écrit chaque prompt et chaque réponse finale dans un fichier .md par session :
 #   $ORCH_HOME/agents/<nom>/sessions/<date>_<session8>.md
@@ -7,7 +9,7 @@
 set -uo pipefail
 
 [ -n "${ORCH_AGENT:-}" ] || exit 0
-ORCH_HOME="${ORCH_HOME:-$HOME/.orch}"
+[ -n "${ORCH_HOME:-}" ] || exit 0
 ORCH_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 if [ "$ORCH_AGENT" = coord ]; then DIR="$ORCH_HOME/coord"; else DIR="$ORCH_HOME/agents/$ORCH_AGENT"; fi
 META="$DIR/meta.json"
@@ -27,19 +29,20 @@ mkdir -p "$DIR/sessions"
 FILE="$(ls -1 "$DIR/sessions"/*_"${SID:0:8}".md 2>/dev/null | head -1)"
 if [ -z "$FILE" ]; then
   FILE="$DIR/sessions/$(date '+%Y-%m-%d_%H%M')_${SID:0:8}.md"
-  printf '# %s : session %s\n\nDébut : %s\nSession Claude : %s\ncwd : %s\n' \
+  printf '# %s : session %s\n\nDébut : %s\nSession : %s\ncwd : %s\n' \
     "$ORCH_AGENT" "${SID:0:8}" "$NOW" "$SID" "$(field .cwd)" >"$FILE"
   meta_set '.sessions += [{id:$s, file:$f, started:$t}]' --arg s "$SID" --arg f "sessions/$(basename "$FILE")" --arg t "$NOW"
 fi
 meta_set '.session_id=$s | .updated=$t' --arg s "$SID" --arg t "$NOW"
 
 case "$EVENT" in
-  UserPromptSubmit)
+  UserPromptSubmit|BeforeAgent)
     printf '\n### Prompt (%s)\n\n%s\n' "$NOW" "$(field .prompt)" >>"$FILE"
     meta_set '.status="working"'
     ;;
-  Stop)
+  Stop|AfterAgent)
     TEXT="$(field .last_assistant_message)"
+    [ -n "$TEXT" ] || TEXT="$(field .prompt_response)"
     if [ -z "$TEXT" ]; then
       # Repli : texte des messages assistant depuis le dernier vrai prompt utilisateur.
       TP="$(field .transcript_path)"
