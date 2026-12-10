@@ -453,6 +453,136 @@ def read_screen(p, a):
     return None
 
 
+# --- ligne d'état : contexte et git -----------------------------------------------------
+# Contexte (backend claude seulement) : usage de la dernière réponse du fil principal dans le
+# transcript. Comme la statusline de Claude Code, le contexte courant est la somme
+# input_tokens + cache_creation_input_tokens + cache_read_input_tokens (sans les tokens de sortie).
+# Le transcript ne donne pas la taille de fenêtre : elle se déduit du modèle (1M natif pour Fable,
+# Sonnet 5+, Haiku 5.5 et Opus 4.7+, 200k sinon), sauf CLAUDE_CODE_DISABLE_1M_CONTEXT.
+# Git : lu à chaque demande dans le répertoire courant réel de la session (champ cwd du
+# transcript, sinon celui du meta.json), car un agent peut changer de branche ou de worktree.
+
+CTX_CACHE = {}  # chemin du transcript -> (signature, contexte, cwd)
+GIT_CACHE = {}  # cwd -> (instant, état)
+GIT_TTL = 2.0
+CWD_RE = re.compile(rb'"cwd":"((?:[^"\\]|\\.)*)"')
+
+
+def context_window(model):
+    """Taille de fenêtre du modèle, ou None s'il est inconnu (pas de chiffre inventé)."""
+    m = re.match(r"^claude-(fable|mythos|opus|sonnet|haiku)-(\d+)(?:-(\d{1,2}))?(?:-|$)", model or "")
+    if not m:
+        return None
+    if os.environ.get("CLAUDE_CODE_DISABLE_1M_CONTEXT") or "[1m]" in model:
+        return 1_000_000 if "[1m]" in model else 200_000
+    fam, ver = m.group(1), (int(m.group(2)), int(m.group(3) or 0))
+    big = {"fable": (0, 0), "mythos": (0, 0), "sonnet": (5, 0), "haiku": (5, 5), "opus": (4, 7)}[fam]
+    return 1_000_000 if ver >= big else 200_000
+
+
+def transcript_context(path):
+    """(contexte, cwd courant) lus par la fin du transcript ; contexte None s'il n'y a pas encore d'usage."""
+    st = path.stat()
+    sig = f"{st.st_size}:{st.st_mtime_ns}"
+    hit = CTX_CACHE.get(str(path))
+    if hit and hit[0] == sig:
+        return hit[1], hit[2]
+    ctx, cwd, model, n = None, None, "", ACT_TAIL
+    while True:
+        start = max(0, st.st_size - n)
+        with open(path, "rb") as f:
+            f.seek(start)
+            lines = f.read(st.st_size - start).split(b"\n")
+        if start > 0:
+            lines = lines[1:]
+        for raw in reversed(lines):
+            if cwd is None and b'"cwd":"' in raw and b'"isSidechain":true' not in raw:
+                m = CWD_RE.search(raw[-4000:]) or CWD_RE.search(raw)
+                if m:
+                    try:
+                        cwd = json.loads(b'"' + m.group(1) + b'"')
+                    except ValueError:
+                        pass
+            if ctx is not None:
+                if cwd is not None:
+                    break
+                continue
+            boundary = b'"compact_boundary"' in raw
+            if not boundary and not (b'"type":"assistant"' in raw and b'"usage"' in raw):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(o, dict) or o.get("isSidechain"):
+                continue
+            if o.get("type") == "system" and o.get("subtype") == "compact_boundary":
+                post = (o.get("compactMetadata") or {}).get("postTokens")
+                if isinstance(post, int):
+                    ctx = {"tokens": post, "compacted": True}
+                continue
+            msg = o.get("message") or {}
+            u = msg.get("usage")
+            if o.get("type") != "assistant" or not isinstance(u, dict) or msg.get("model") == "<synthetic>":
+                continue
+            model = model or str(msg.get("model") or "")
+            ctx = {"tokens": sum(int(u.get(k) or 0) for k in
+                                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))}
+        if (ctx is not None and cwd is not None) or start == 0 or n >= ACT_TAIL_MAX:
+            break
+        n *= 4
+    if ctx is not None:
+        if not model:  # après un compactage : le modèle est celui de la dernière réponse d'avant
+            for raw in reversed(lines):
+                m = re.search(rb'"model":"(claude-[\w.\[\]-]+)"', raw) if b'"type":"assistant"' in raw else None
+                if m:
+                    model = m.group(1).decode()
+                    break
+        ctx["model"] = model
+        ctx["window"] = context_window(model)
+        if ctx["window"] and ctx["tokens"] > ctx["window"]:
+            ctx["window"] = 1_000_000 if ctx["tokens"] <= 1_000_000 else None
+    CTX_CACHE[str(path)] = (sig, ctx, cwd)
+    return ctx, cwd
+
+
+def git_out(cwd, *args):
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=3,
+                           env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def git_state(cwd):
+    """Où travaille l'agent : branche du dépôt principal, worktree lié, HEAD détachée ou hors git."""
+    now = time.monotonic()
+    hit = GIT_CACHE.get(cwd)
+    if hit and now - hit[0] < GIT_TTL:
+        return hit[1]
+    out = {"kind": "none", "cwd": cwd}
+    if not os.path.isdir(cwd):
+        out["kind"] = "missing"
+    else:
+        dirs = git_out(cwd, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--show-toplevel")
+        if dirs and len(dirs.split("\n")) == 3:
+            git_dir, common, top = dirs.split("\n")
+            branch = git_out(cwd, "symbolic-ref", "--short", "-q", "HEAD")  # marche aussi sans commit
+            sha = git_out(cwd, "rev-parse", "--short", "HEAD") or ""
+            # Dépôt principal : le dossier parent du .git commun (pour un dépôt nu, le dépôt lui-même).
+            repo = common[:-5] if common.endswith("/.git") else common
+            out = {"kind": "branch" if branch else "detached", "cwd": cwd, "branch": branch or "", "sha": sha,
+                   "repo": os.path.basename(repo), "root": top}
+            if os.path.realpath(git_dir) != os.path.realpath(common):
+                out["worktree"] = os.path.basename(top)
+                out["main"] = repo
+    if len(GIT_CACHE) > 200:
+        GIT_CACHE.clear()
+    GIT_CACHE[cwd] = (now, out)
+    return out
+
+
 # --- actions via la CLI orch ---------------------------------------------------------
 
 def run_orch(root, home, args, stdin=None, project=None, timeout=180):
@@ -540,6 +670,8 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/dictate":
                 _, home = project_home(q.get("p")); agent_dir(home, q.get("a"))
                 return self.send_json(200, dict_state(q.get("p"), q.get("a")))
+            if u.path == "/api/statline":
+                return self.send_json(200, self.api_statline(q.get("p"), q.get("a")))
             if u.path == "/api/activity":
                 return self.send_json(200, self.api_activity(q.get("p"), q.get("a"), q.get("sig")))
             return self.send_json(404, {"error": "introuvable"})
@@ -667,6 +799,22 @@ class Handler(BaseHTTPRequestHandler):
         if screen is None:
             return {"ok": False, "screen": "", "message": "onglet fermé"}
         return {"ok": True, "screen": screen}
+
+    def api_statline(self, p, a):
+        """Ligne d'état : tokens du contexte (claude seulement, sinon null) et état git du cwd réel."""
+        root, home = project_home(p)
+        meta = read_json(agent_dir(home, a) / "meta.json")
+        ctx, cwd = None, None
+        if meta.get("backend") == "claude":
+            try:
+                path = claude_transcript(meta.get("session_id"))
+                if path:
+                    ctx, cwd = transcript_context(path)
+            except OSError:
+                pass
+        if not isinstance(cwd, str) or not os.path.isabs(cwd):
+            cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) and meta.get("cwd") else str(root)
+        return {"ctx": ctx, "git": git_state(cwd)}
 
     def api_activity(self, p, a, sig=None):
         """Activité du tour en cours : transcript structuré (claude), sinon écran de l'onglet."""

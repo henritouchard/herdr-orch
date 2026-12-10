@@ -147,6 +147,22 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 #reply textarea:focus { outline: none; border-color: var(--accent); }
 #reply .bar { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
 #reply .bar .grow { flex: 1; }
+/* ligne d'état sous la zone de saisie : contexte de la session et position git */
+#reply .bar { flex-wrap: wrap; }
+#reply .bar #status { min-width: 0; }
+#stat { display: flex; align-items: center; gap: 14px; flex: none; font-size: 12px; white-space: nowrap; }
+#stat:empty { display: none; }
+#stat .it { display: inline-flex; align-items: center; gap: 6px; }
+#stat svg { width: 14px; height: 14px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+#stat .gauge { width: 56px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+#stat .gauge i { display: block; height: 100%; min-width: 2px; border-radius: 3px; background: var(--idle); }
+#stat .gauge.mid i { background: var(--working); } #stat .gauge.high i { background: var(--blocked); }
+#stat b { font-weight: 600; color: var(--text); }
+#stat .wt { border: 1px dashed color-mix(in srgb, var(--accent) 55%, var(--line)); border-radius: 999px; padding: 0 8px 0 6px; color: var(--accent); }
+#stat .wt b { color: var(--accent); }
+#stat .wt .on { color: var(--muted); }
+#stat .tag { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
+#stat .det { color: var(--working); } #stat .det b { color: var(--working); }
 .err { color: var(--blocked); white-space: pre-wrap; }
 .ok { color: var(--idle); }
 
@@ -183,7 +199,7 @@ dialog textarea { min-height: 140px; }
   <div id="reply" hidden>
     <div class="col">
       <textarea id="text" placeholder="Répondre à l'agent…"></textarea>
-      <div class="bar"><span id="status" class="grow"></span><button id="send" class="primary">Envoyer</button></div>
+      <div class="bar"><span id="stat"></span><span id="status" class="grow"></span><button id="send" class="primary">Envoyer</button></div>
     </div>
   </div>
 </main>
@@ -398,6 +414,7 @@ window.addEventListener("hashchange", () => {
 // ---------- panneau principal ----------
 function select(sel, keepView, fromHash) {
   state.sel = sel; state.mtime = 0; state.agent = null; state.work = null; state.foldOpen = false;
+  state.stat = null; renderStat(); refreshStat();
   if (!keepView) state.view = sel.a ? "conv" : "topics";
   if (!fromHash && location.hash !== hrefOf(sel.p, sel.a)) location.hash = hrefOf(sel.p, sel.a);
   document.title = `${sel.a ? sel.a + " · " : ""}${sel.p} · orch`;
@@ -599,6 +616,60 @@ async function refreshWork() {
   renderWork();
 }
 
+// ---------- ligne d'état : contexte et git ----------
+// Sous la zone de saisie, comme la statusline du terminal. Tokens : backend claude seulement (rien sinon).
+// Git : relu côté serveur à chaque passage, l'agent peut changer de branche ou entrer dans un worktree.
+const ICON = {
+  ctx: '<svg viewBox="0 0 16 16"><path d="M8 2 2 5l6 3 6-3-6-3zM2 8l6 3 6-3M2 11l6 3 6-3"/></svg>',
+  branch: '<svg viewBox="0 0 16 16"><circle cx="4.5" cy="3.5" r="1.7"/><circle cx="4.5" cy="12.5" r="1.7"/><circle cx="11.5" cy="5" r="1.7"/><path d="M4.5 5.2v5.6M11.5 6.7c0 2.6-2.2 3.3-7 3.6"/></svg>',
+  worktree: '<svg viewBox="0 0 16 16"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3.5h-4a1 1 0 0 0-1 1z"/><path d="M6 11.5V8.2M6 9.8c2.2 0 4-.3 4-1.6"/></svg>',
+  detached: '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.4"/><path d="M1.5 8h4.1M10.4 8h4.1"/></svg>',
+  none: '<svg viewBox="0 0 16 16"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3.5h-4a1 1 0 0 0-1 1z"/></svg>',
+};
+function fmtTok(n) {
+  if (n >= 1e6) return (n / 1e6).toFixed(n % 1e6 ? 2 : 0).replace(/\.?0+$/, "").replace(".", ",") + "M";
+  if (n >= 1000) return Math.round(n / 1000) + "k";
+  return String(n);
+}
+function renderStat() {
+  const el = $("#stat"); if (!el) return;
+  const s = state.stat, out = [];
+  if (!s) { el.innerHTML = ""; return; }
+  const c = s.ctx;
+  if (c) {
+    const nf = n => n.toLocaleString("fr-FR");
+    const pct = c.window ? Math.min(100, c.tokens * 100 / c.window) : null;
+    const tip = `Contexte de la session : ${nf(c.tokens)} tokens${c.window ? ` sur ${nf(c.window)}` : ""}`
+      + (c.compacted ? " (estimation juste après un compactage)" : " (entrée + cache lu + cache écrit de la dernière réponse)")
+      + (c.model ? `\nModèle : ${c.model}` : "") + (c.window ? "" : "\nTaille de fenêtre inconnue pour ce modèle");
+    out.push(`<span class="it" title="${esc(tip)}">${ICON.ctx}`
+      + (pct === null ? "" : `<span class="gauge${pct >= 85 ? " high" : pct >= 60 ? " mid" : ""}"><i style="width:${pct.toFixed(1)}%"></i></span>`)
+      + `<span>${c.compacted ? "≈ " : ""}<b>${fmtTok(c.tokens)}</b>${c.window ? ` / ${fmtTok(c.window)} · ${pct < 1 && c.tokens ? "< 1" : Math.round(pct)} %` : " tokens"}</span></span>`);
+  }
+  const g = s.git;
+  if (g) {
+    const where = g.branch ? `<b>${esc(g.branch)}</b>` : `<span class="det">détachée${g.sha ? ` @ <b class="mono">${esc(g.sha)}</b>` : ""}</span>`;
+    if (g.kind === "missing") out.push(`<span class="it det" title="${esc(g.cwd)}">${ICON.none}<span>dossier introuvable</span></span>`);
+    else if (g.kind === "none") out.push(`<span class="it" title="${esc(g.cwd)}\nCe dossier n'est pas dans un dépôt git">${ICON.none}<span>hors git</span></span>`);
+    else if (g.worktree) out.push(`<span class="it wt" title="${esc(`Worktree git : ${g.root}\nDépôt principal : ${g.main}\nRépertoire de l'agent : ${g.cwd}`)}">${ICON.worktree}<span class="tag">worktree</span><b>${esc(g.worktree)}</b><span class="on">sur</span>${where}</span>`);
+    else out.push(`<span class="it${g.branch ? "" : " det"}" title="${esc(`${g.branch ? "Branche" : "HEAD détachée"} du dépôt ${g.repo}\nRépertoire de l'agent : ${g.cwd}`)}">${g.branch ? ICON.branch : ICON.detached}${where}</span>`);
+  }
+  const html = out.join("");
+  if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
+}
+let statBusy = false;
+async function refreshStat() {
+  if (statBusy || !state.sel || !state.sel.a) return;
+  const { p, a } = state.sel;
+  statBusy = true;
+  try {
+    const d = await api(`/api/statline?p=${encodeURIComponent(p)}&a=${encodeURIComponent(a)}`);
+    if (state.sel && state.sel.p === p && state.sel.a === a) { state.stat = d; renderStat(); }
+  } catch (_) {}
+  statBusy = false;
+  if (state.sel && state.sel.a && (state.sel.p !== p || state.sel.a !== a)) refreshStat();   // agent changé entre-temps
+}
+
 async function toggleLive() {
   const el = $("#live");
   if (el.classList.toggle("open")) refreshLive();
@@ -770,6 +841,7 @@ document.addEventListener("keydown", e => {
     if (state.sel && state.sel.a) { loadAgent(false); refreshLive(); refreshUnblock(); }
   }, 2000);
   setInterval(() => { if (!document.hidden) refreshWork(); }, 1000);
+  setInterval(() => { if (!document.hidden) refreshStat(); }, 3000);
 })();
 </script>
 </body>
