@@ -43,6 +43,23 @@ orch init --name api --backend codex   # ou en choisissant
 
 Avec Claude Code : au premier lancement dans un projet, Claude demande de faire confiance au dossier. `orch setup` s'en charge ; sinon lance `claude` une fois dans le projet et accepte (ou réponds dans l'onglet coord au premier `orch up`). Tant que ce n'est pas fait, les agents restent bloqués : orch garde leur demande en attente et `orch send <nom>` l'envoie une fois la question réglée.
 
+**Reprendre un projet Claude cloud**
+
+Pour qu'orch connaisse l'historique d'un projet mené dans Claude (claude.ai, Claude Desktop) :
+
+1. Colle le prompt de [`prompts/export-from-claude-project.md`](prompts/export-from-claude-project.md) dans le chat du projet cloud. Il produit un dossier `orch-export/` (`history.md` + un dossier par fil) et le dépose dans `<projet>/.orch-import/` s'il a accès à ta machine, sinon il te le donne en zip.
+2. Adopte le projet local et importe :
+
+```bash
+orch setup ~/Projects/mon-projet
+cd ~/Projects/mon-projet
+orch import .orch-import --dry-run     # voir ce qui serait importé
+orch import .orch-import
+orch up mon-projet
+```
+
+`history.md` devient la mémoire du projet : le coordinateur le lit en premier à chaque session et le tient à jour. Chaque fil devient un agent terminé (ou en attente), avec son résumé et son historique ; un nom déjà pris reçoit le suffixe `-imp`. `orch send <agent> "..."` le relance dans une nouvelle session qui relit son résumé. `.orch-import/` est exclu de git par `orch init`.
+
 **Au quotidien**
 
 ```bash

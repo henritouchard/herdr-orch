@@ -340,7 +340,14 @@ $text}"; first=1
   [ -n "$text" ] || die "message vide"
   if ! live "$name"; then
     echo "orch: l'onglet de '$name' est fermé, je le rouvre" >&2
-    reopen "$name"; [ "$REOPEN_FRESH" = 1 ] && first=1
+    reopen "$name"
+    if [ "$REOPEN_FRESH" = 1 ]; then
+      # Nouvelle session (pas de reprise possible, ou agent importé) : l'agent repart de son résumé.
+      first=1
+      text="Reprise d'une tâche dans une nouvelle session : lis d'abord $(agent_dir "$name")/summary.md (et au besoin les fichiers de $(agent_dir "$name")/sessions/).
+
+$text"
+    fi
   fi
   send_prompt "$name" "$text" "$first"
   [ "$ORCH_BLOCKED" = 1 ] && return
@@ -413,6 +420,84 @@ cmd_status() {
     printf '%-20s %-8s %-10s %s\n' "$n" "$(jq -r .backend "$m")" "$s" "$(jq -r .status "$m")"
   done
   cmd_index
+}
+
+# Importe un export (projet Claude cloud ou autre) : history.md + agents/<nom>/{summary.md, meta.json, sessions/}.
+import_name() { # nom libre dans agents/ : <nom>, sinon <nom>-imp, <nom>-imp2... (19 caractères max)
+  local base="$1" n i=1 suf
+  base="$(tr 'A-Z' 'a-z' <<<"$base" | sed -e 's/[^a-z0-9_-]/-/g' -e 's/^[^a-z]*//')"
+  [ -n "$base" ] || base=agent
+  [ "$base" = "$COORD" ] && base=coord-chat
+  n="${base:0:19}"
+  while [ -e "$AGENTS/$n" ] || grep -qxF "$n" <<<"${IMPORT_TAKEN:-}"; do
+    if [ "$i" = 1 ]; then suf=-imp; else suf="-imp$i"; fi
+    n="${base:0:$((19 - ${#suf}))}"; n="${n%-}$suf"; i=$((i + 1))
+  done
+  echo "$n"
+}
+
+cmd_import() { # import <dossier> [--dry-run]
+  local src="" dry=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --dry-run|-n) dry=1; shift ;;
+    -*) die "option inconnue : $1" ;;
+    *) src="$1"; shift ;;
+  esac; done
+  [ -n "$src" ] || die "usage : orch import <dossier d'export> [--dry-run]"
+  [ -d "$src" ] || die "dossier introuvable : $src"
+  src="$(cd "$src" && pwd)"
+  [ -f "$src/history.md" ] || [ -d "$src/agents" ] || die "$src ne ressemble pas à un export (ni history.md ni agents/)"
+  local stamp; stamp="$(date '+%Y-%m-%d_%H%M')"
+  [ "$dry" = 1 ] && echo "(simulation : rien n'est écrit)"
+
+  if [ -f "$src/history.md" ]; then
+    if [ -f "$ORCH_HOME/history.md" ]; then
+      echo "history.md : remplace l'actuel, gardé en history.$stamp.md"
+      [ "$dry" = 1 ] || mv "$ORCH_HOME/history.md" "$ORCH_HOME/history.$stamp.md"
+    else
+      echo "history.md : importé"
+    fi
+    [ "$dry" = 1 ] || cp "$src/history.md" "$ORCH_HOME/history.md"
+  fi
+
+  local count=0 d IMPORT_TAKEN=""
+  for d in "$src"/agents/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"
+    local orig name m="$d/meta.json" nsess
+    orig="$(basename "$d")"
+    [ -f "$m" ] && jq -e . "$m" >/dev/null 2>&1 || m=""
+    [ -n "$m" ] && orig="$(jq -r --arg o "$orig" '.name // $o' "$m")"
+    name="$(import_name "$orig")"
+    IMPORT_TAKEN+="$name"$'\n'
+    nsess="$(ls "$d/sessions"/*.md 2>/dev/null | wc -l | tr -d ' ')"
+    printf '  %-20s ← %-20s %s session(s)%s\n' "$name" "$orig" "$nsess" "$([ "$name" != "$orig" ] && echo "  (renommé : nom déjà pris)")"
+    count=$((count + 1))
+    [ "$dry" = 1 ] && continue
+
+    local dst="$AGENTS/$name"
+    mkdir -p "$dst/sessions"
+    if [ -f "$d/summary.md" ]; then cp "$d/summary.md" "$dst/summary.md"
+    else printf '# %s\n\n## But\n\n(importé sans résumé)\n\n## Sujets\n\n## Fait\n\n## En cours / questions\n' "$name" >"$dst/summary.md"; fi
+    [ "$nsess" = 0 ] || cp "$d/sessions"/*.md "$dst/sessions/"
+    local files; files="$(cd "$dst/sessions" && ls -1 *.md 2>/dev/null | jq -R . | jq -s .)"
+    jq -n --arg n "$name" --arg b "$ORCH_BACKEND" --arg c "$PROJ_ROOT" --arg t "$(now)" --arg o "$orig" \
+      --argjson in "$( [ -n "$m" ] && cat "$m" || echo '{}')" --argjson f "${files:-[]}" '{
+        name: $n, backend: $b, cwd: $c,
+        goal: ($in.goal // $in.title // "(importé)"),
+        title: ($in.title // $o),
+        status: ($in.status // "done"),
+        session_id: null,
+        sessions: ($f | map({id: "import", file: ("sessions/" + .), started: ($in.created // $t)})),
+        created: ($in.created // $t), updated: ($in.updated // $t),
+        imported: true, imported_at: $t, imported_from: $o
+      }' >"$dst/meta.json"
+  done
+
+  if [ "$dry" = 1 ]; then echo "$count agent(s) seraient importés dans '$PROJ'"; return; fi
+  cmd_index
+  echo "$count agent(s) importé(s) dans '$PROJ'. Index : orch list, orch topics. Coordinateur : orch up $PROJ"
+  echo "Un agent importé repart sur une nouvelle session qui relit son summary.md : orch send <nom> \"...\""
 }
 
 cmd_done() {
@@ -509,6 +594,8 @@ cmd_init() { # init [dossier] [--name N] [--backend B]
     case "$ex" in /*) ;; *) ex="$root/$ex" ;; esac
     mkdir -p "$(dirname "$ex")"
     grep -qxF '.agents/orch/' "$ex" 2>/dev/null || echo '.agents/orch/' >>"$ex"
+    # Export d'un projet Claude cloud déposé dans le projet avant « orch import ».
+    grep -qxF '.orch-import/' "$ex" 2>/dev/null || echo '.orch-import/' >>"$ex"
   fi
   ORCH_HOME="$home"; load_project
   cmd_index
@@ -585,6 +672,7 @@ Dans un projet (ou avec ORCH_HOME)
   orch reopen <nom>                                 rouvre un onglet fermé (reprend la session si possible)
   orch new <nom> [txt]                              nouvelle session (contexte vierge)
   orch done <nom>                                   marque l'agent comme terminé
+  orch import <export> [--dry-run]                  importe l'historique d'un projet (history.md + agents/)
 
 Backends : claude, codex, gemini, ou tout --kind Herdr (opencode, cursor, amp...) en mode générique.
 EOF
@@ -612,6 +700,7 @@ case "$sub" in
   live) herdr agent read "$(hname "${1:?nom}")" --source recent-unwrapped --lines "${2:-60}" ;;
   reopen) cmd_reopen "${1:?nom}" ;;
   done) cmd_done "${1:?nom}" ;;
+  import) cmd_import "$@" ;;
   hooks) cmd_hooks "$@" ;;
   _fallback_stop) fallback_log "$1" Stop "$2" ;;
   help|-h|--help) usage ;;
