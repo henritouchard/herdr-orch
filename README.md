@@ -71,6 +71,24 @@ orch projects          # liste des projets
 
 Ensuite tu parles au coordinateur. Il crée un agent par nouvelle tâche (`orch spawn`) dans un onglet en arrière-plan, renvoie vers un agent existant quand ta demande prolonge une tâche (`orch send`), et fait les récaps depuis `summary.md`. Tu peux aller dans l'onglet d'un agent quand tu veux (`orch focus <nom>`) et lui parler directement.
 
+
+**Lire et répondre dans le navigateur : `orch view`**
+
+```bash
+orch view                      # http://127.0.0.1:7700, ouvre le navigateur
+orch view --port 7800 --no-open
+```
+
+Interface web locale (Python 3 stdlib, aucune dépendance, écoute seulement sur 127.0.0.1) :
+
+- à gauche, tous les projets et leurs agents avec leur état (pastille verte idle, orange working, rouge blocked, grise done ou fermé) ; `j` / `k` pour passer d'un agent à l'autre, `/` pour filtrer par nom ou sujet ;
+- à droite, la conversation rendue en Markdown (tes messages en bulles, les réponses en texte), le résumé, et au niveau du projet les sujets et l'historique ; tout se rafraîchit seul ;
+- une zone de réponse en bas (`Ctrl`+`Entrée`) qui passe par `orch send`, et « Nouvel agent » au niveau du projet (`orch spawn`) ;
+- chaque agent a son URL (`http://127.0.0.1:7700/#/<projet>/<agent>`) : clic-milieu ou ↗ pour l'ouvrir dans un onglet du navigateur, retour / avant fonctionnent ;
+- quand un agent est bloqué (question à choix, permission, confiance de dossier), un encadré montre son écran et des touches (↑ ↓ Entrée Échap Tab 1 2 3 y n, ou une réponse libre) pour répondre sans aller dans le terminal. En ligne de commande : `orch keys <agent> down enter`.
+
+« ouvrir dans le terminal » reste disponible pour basculer sur l'onglet Herdr de l'agent.
+
 ## Commandes
 
 | commande | effet |

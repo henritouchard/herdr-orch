@@ -500,6 +500,26 @@ cmd_import() { # import <dossier> [--dry-run]
   echo "Un agent importé repart sur une nouvelle session qui relit son summary.md : orch send <nom> \"...\""
 }
 
+# Touches envoyées à un agent bloqué (question de confiance, permission, choix), sans passer par le terminal.
+KEYS_OK=" up down left right enter esc tab space backspace 0 1 2 3 4 5 6 7 8 9 y n "
+cmd_keys() { # keys <nom> [--text T] [touche...]
+  local name="${1:-}"; shift || true
+  exists "$name" || die "agent inconnu : $name"
+  live "$name" || die "l'onglet de '$name' est fermé"
+  local text="" keys=()
+  while [ $# -gt 0 ]; do case "$1" in
+    --text) text="$2"; shift 2 ;;
+    *) [[ "$KEYS_OK" == *" $1 "* ]] || die "touche non autorisée : $1 (permises :$KEYS_OK)"; keys+=("$1"); shift ;;
+  esac; done
+  if [ -n "$text" ]; then
+    local pane; pane="$(herdr agent get "$(hname "$name")" | jq -r '.result.agent.pane_id // empty')"
+    [ -n "$pane" ] || die "pane introuvable pour '$name'"
+    herdr pane send-text "$pane" "$text" >/dev/null
+  fi
+  [ ${#keys[@]} -eq 0 ] || herdr agent send-keys "$(hname "$name")" "${keys[@]}" >/dev/null
+  echo "touches envoyées à '$name'"
+}
+
 cmd_done() {
   exists "$1" || die "agent inconnu : $1"
   meta_set "$1" '.status="done" | .updated=$t' --arg t "$(now)"; cmd_index; echo "'$1' marqué terminé"
@@ -641,6 +661,27 @@ cmd_setup() { # setup [dossier] [--name N] [--backend B] [--no-trust]
   echo "projet '$INIT_NAME' prêt. Ensuite : orch up $INIT_NAME"
 }
 
+cmd_view() { # view [--port P] [--no-open] : interface web locale (127.0.0.1)
+  local port=7700 open=1
+  while [ $# -gt 0 ]; do case "$1" in
+    --port) port="$2"; shift 2 ;;
+    --no-open) open=0; shift ;;
+    *) die "usage : orch view [--port P] [--no-open]" ;;
+  esac; done
+  [[ "$port" =~ ^[0-9]+$ ]] || die "port invalide : $port"
+  need python3
+  local url="http://127.0.0.1:$port"
+  if curl -fsS -m 2 "$url/api/projects" >/dev/null 2>&1; then
+    echo "orch view tourne déjà : $url"
+    [ "$open" = 1 ] && command -v xdg-open >/dev/null && xdg-open "$url" >/dev/null 2>&1 &
+    return 0
+  fi
+  if [ "$open" = 1 ] && command -v xdg-open >/dev/null; then
+    (sleep 0.7; xdg-open "$url" >/dev/null 2>&1) &
+  fi
+  ORCH_BIN="$ORCH_ROOT/bin/orch" exec python3 "$ORCH_ROOT/view/server.py" --port "$port"
+}
+
 cmd_projects() {
   [ -s "$REGISTRY" ] || { echo "aucun projet (orch init)"; return; }
   jq -r 'to_entries[] | "\(.key)\t\(.value)"' "$REGISTRY" | while IFS=$'\t' read -r n r; do
@@ -659,6 +700,7 @@ Setup
                                                     adopte un projet (existant ou non) : init + confiance Claude
   orch init [dossier] [--name N] [--backend B]      initialise un projet (.agents/orch/), relançable
   orch projects                                     projets enregistrés
+  orch view [--port P] [--no-open]                  interface web : lire et répondre aux agents (127.0.0.1:7700)
   orch hooks <install|uninstall|status> [B]         hooks de journalisation (codex, gemini)
 
 Dans un projet (ou avec ORCH_HOME)
@@ -669,6 +711,7 @@ Dans un projet (ou avec ORCH_HOME)
   orch list | topics | status                       index des agents / des sujets / état live
   orch recap <nom> [--full]                         résumé + dernier échange (ou tout)
   orch live <nom> [lignes]                          écran actuel de l'agent
+  orch keys <nom> [--text T] [touches...]           répond à un agent bloqué (up down enter esc tab 1-9 y n...)
   orch reopen <nom>                                 rouvre un onglet fermé (reprend la session si possible)
   orch new <nom> [txt]                              nouvelle session (contexte vierge)
   orch done <nom>                                   marque l'agent comme terminé
@@ -680,13 +723,14 @@ EOF
 
 sub="${1:-help}"; shift || true
 case "$sub" in
-  init|setup|projects|hooks|up|help|-h|--help) ;;
+  init|setup|projects|hooks|up|view|help|-h|--help) ;;
   *) load_project ;;
 esac
 case "$sub" in
   init) cmd_init "$@" ;;
   setup) cmd_setup "$@" ;;
   projects) cmd_projects ;;
+  view) cmd_view "$@" ;;
   up) cmd_up "$@" ;;
   spawn) cmd_spawn "$@" ;;
   send) cmd_send "$@" ;;
@@ -697,10 +741,12 @@ case "$sub" in
   index) cmd_index ;;
   status) cmd_status ;;
   recap) cmd_recap "${1:?nom}" "${2:-}" ;;
-  live) herdr agent read "$(hname "${1:?nom}")" --source recent-unwrapped --lines "${2:-60}" ;;
+  live) herdr agent read "$(hname "${1:?nom}")" --source recent-unwrapped --lines "${2:-60}" 2>/dev/null ||
+        herdr agent read "$(hname "$1")" --source visible ;;
   reopen) cmd_reopen "${1:?nom}" ;;
   done) cmd_done "${1:?nom}" ;;
   import) cmd_import "$@" ;;
+  keys) cmd_keys "$@" ;;
   hooks) cmd_hooks "$@" ;;
   _fallback_stop) fallback_log "$1" Stop "$2" ;;
   help|-h|--help) usage ;;
