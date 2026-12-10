@@ -207,7 +207,19 @@ open_tab() { # <name> <cwd> <focus:0|1> <new|resume> [session-id]
     --arg p "$pane" --arg w "$ws" --argjson r "$res"
 
   BARGS=(); backend_args "$mode" "$name" "$dir" "$sid"
-  herdr agent start "$(hname "$name")" --kind "$BACKEND_KIND" --pane "$pane" -- "${BARGS[@]}" >/dev/null
+  # Herdr échoue si l'agent bloque au démarrage (confiance de dossier, permission...) :
+  # orch ne répond jamais à sa place, il note l'état et laisse l'humain trancher dans l'onglet.
+  ORCH_BLOCKED=0
+  local out
+  if ! out="$(herdr agent start "$(hname "$name")" --kind "$BACKEND_KIND" --pane "$pane" -- "${BARGS[@]}" 2>&1)"; then
+    case "$out" in
+      *agent_not_ready*|*blocked*)
+        ORCH_BLOCKED=1
+        meta_set "$name" '.status="blocked" | .updated=$t' --arg t "$(now)"
+        echo "orch: '$name' attend une réponse au démarrage (confiance de dossier ?). Réponds dans l'onglet : orch focus $name (ou orch live $name pour voir)" >&2 ;;
+      *) die "herdr agent start a échoué : $out" ;;
+    esac
+  fi
 }
 
 # Journalisation de repli (backend sans hooks) : réutilise orch-hook avec un événement synthétique.
@@ -238,8 +250,14 @@ send_prompt() { # <name> <text> [first:0|1]
 
 $text"
   fi
+  if [ "${ORCH_BLOCKED:-0}" = 1 ]; then
+    meta_set "$name" '.pending=$p' --arg p "$text"
+    echo "demande gardée en attente : une fois la question réglée, « orch send $name » l'envoie"; return 0
+  fi
   if [ "$BACKEND_HOOKS" = none ]; then fallback_log "$name" UserPromptSubmit "$text"; fi
-  herdr agent prompt "$(hname "$name")" "$full" >/dev/null
+  local out
+  out="$(herdr agent prompt "$(hname "$name")" "$full" 2>&1)" ||
+    die "envoi refusé par herdr ($out). L'agent attend peut-être une réponse : orch live $name"
   if [ "$BACKEND_HOOKS" = none ]; then fallback_capture "$name"; fi
 }
 
@@ -268,7 +286,7 @@ cmd_up() { # up [projet] [--resume] [--backend B] [--new-ws] : coordinateur du p
   cmd_index
   load_backend "$(mget "$COORD" .backend)"
   local sid; sid="$(mget "$COORD" .session_id)"
-  if [ "$resume" = 1 ] && [ -n "$sid" ] && [ "$BACKEND_HOOKS" != none ]; then
+  if [ "$resume" = 1 ] && [ -n "$sid" ] && [ "$BACKEND_HOOKS" != none ] && [ "$(mget "$COORD" '.sessions|length')" != 0 ]; then
     open_tab "$COORD" "$(agent_dir "$COORD")" 1 resume "$sid"
   elif [ "$BACKEND_SETS_ID" = 1 ]; then
     open_tab "$COORD" "$(agent_dir "$COORD")" 1 new "$(uuid)"
@@ -299,28 +317,41 @@ cmd_spawn() { # spawn <name> [--cwd DIR] [--backend B] <prompt...|->
   load_backend "$backend"
   if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
   send_prompt "$name" "$prompt" 1
+  [ "$ORCH_BLOCKED" = 1 ] && return
   echo "agent '$name' ($backend) lancé dans un onglet Herdr. Y aller : orch focus $name"
 }
 
 cmd_send() { # send <name> <texte...|->
   local name="${1:-}"; shift || true
   exists "$name" || die "agent inconnu : $name"
-  local text; text="$(read_text "$@")"
-  local first=0
+  local text pending first=0
+  pending="$(mget "$name" .pending)"
+  if [ $# -eq 0 ] && [ -n "$pending" ]; then text=""; else text="$(read_text "$@")"; fi
+  if [ -n "$pending" ]; then
+    # Demande initiale restée en attente (agent bloqué au démarrage) : envoyée en premier.
+    text="$pending${text:+
+
+$text}"; first=1
+  fi
+  [ -n "$text" ] || die "message vide"
   if ! live "$name"; then
     echo "orch: l'onglet de '$name' est fermé, je le rouvre" >&2
-    reopen "$name"; first="$REOPEN_FRESH"
+    reopen "$name"; [ "$REOPEN_FRESH" = 1 ] && first=1
   fi
   send_prompt "$name" "$text" "$first"
+  [ "$ORCH_BLOCKED" = 1 ] && return
+  [ -z "$pending" ] || meta_set "$name" 'del(.pending)'
   echo "envoyé à '$name'"
 }
 
 # Rouvre un onglet fermé. Reprend la session si le backend sait le faire, sinon repart à neuf.
 REOPEN_FRESH=0
+ORCH_BLOCKED=0
 reopen() {
   local name="$1" sid cwd; sid="$(mget "$name" .session_id)"; cwd="$(mget "$name" .cwd)"
   load_backend "$(mget "$name" .backend)"
-  if [ -n "$sid" ] && [ "$BACKEND_HOOKS" != none ]; then
+  # Ne reprend que si le hook a vu la session (un démarrage bloqué n'en crée pas).
+  if [ -n "$sid" ] && [ "$BACKEND_HOOKS" != none ] && [ "$(mget "$name" '.sessions|length')" != 0 ]; then
     open_tab "$name" "$cwd" 0 resume "$sid"; REOPEN_FRESH=0
   else
     if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
@@ -366,13 +397,18 @@ cmd_recap() { # recap <name> [--full]
 }
 
 cmd_status() {
-  cmd_index
-  for m in "$AGENTS"/*/meta.json; do
+  for m in "$ORCH_HOME/$COORD/meta.json" "$AGENTS"/*/meta.json; do
     [ -e "$m" ] || continue
     local n s="fermé"; n="$(jq -r .name "$m")"
-    live "$n" && s="$(herdr agent get "$(hname "$n")" | jq -r '.result.agent.status // .result.status // "?"')"
+    if live "$n"; then
+      s="$(herdr agent get "$(hname "$n")" | jq -r '.result.agent.agent_status // .result.agent.status // "?"')"
+      # Un agent débloqué à la main reste « blocked » dans meta.json tant que le hook n'a rien vu.
+      case "$(jq -r .status "$m"):$s" in blocked:idle|blocked:working|starting:idle|starting:working)
+        meta_set "$n" '.status=$s' --arg s "$s" ;; esac
+    fi
     printf '%-20s %-8s %-10s %s\n' "$n" "$(jq -r .backend "$m")" "$s" "$(jq -r .status "$m")"
   done
+  cmd_index
 }
 
 cmd_done() {
@@ -446,6 +482,7 @@ cmd_init() { # init [dossier] [--name N] [--backend B]
   ORCH_HOME="$home"; load_project
   cmd_index
   load_backend "$backend"; check_hooks
+  [ "$backend" = claude ] && echo "rappel : au premier lancement, Claude Code demande de faire confiance au dossier. Lance « claude » une fois dans $root et accepte (ou réponds dans l'onglet coord au premier « orch up »)."
   echo "ensuite : « orch up » depuis un pane Herdr dans ce projet, ou « orch up $name » de n'importe où"
 }
 

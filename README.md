@@ -27,6 +27,8 @@ orch init --name api --backend codex   # ou en choisissant
 
 Ça crée `.agents/orch/` à la racine du projet, l'ajoute à `.git/info/exclude` (ton `.gitignore` n'est pas touché), et enregistre le projet dans `~/.agents/orch-projects.json`.
 
+Avec Claude Code : au premier lancement dans un projet, Claude demande de faire confiance au dossier. Lance `claude` une fois dans le projet et accepte (ou réponds dans l'onglet coord au premier `orch up`). Tant que ce n'est pas fait, les agents restent bloqués : orch garde leur demande en attente et `orch send <nom>` l'envoie une fois la question réglée.
+
 **Au quotidien**
 
 ```bash
