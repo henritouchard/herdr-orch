@@ -18,6 +18,7 @@
 #   agents/<nom>/prompt.md        demande initiale
 #   agents/<nom>/summary.md       But / Sujets / Fait / En cours, tenu par l'agent
 #   agents/<nom>/sessions/*.md    un fichier par session : prompts + réponses
+#   agents/<nom>/launches.jsonl   agents que celui-ci a lancés ou relancés, et à quel tour (lu par orch view)
 set -euo pipefail
 
 ORCH_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
@@ -286,11 +287,32 @@ $text"
   if [ "$BACKEND_HOOKS" = none ]; then fallback_capture "$name"; fi
 }
 
+# Note que l'agent appelant (ORCH_AGENT, posé par orch sur son onglet) vient de lancer ou relancer
+# <nom>, dans <dossier de l'appelant>/launches.jsonl. « turn » = nombre de réponses déjà journalisées
+# dans sa session : le lancement appartient à la réponse suivante. orch view en tire le bouton de
+# marge qui mène à la conversation de l'agent. Ne doit jamais faire échouer la commande.
+log_launch() { # <spawn|send|new|reopen> <nom>
+  local by="${ORCH_AGENT:-}" kind="$1" name="$2" dir sid file turn
+  [ -n "$by" ] && [ "$by" != "$name" ] && exists "$by" || return 0
+  dir="$(agent_dir "$by")"
+  sid="$(mget "$by" .session_id 2>/dev/null)" || return 0
+  [ -n "$sid" ] || return 0
+  file="$(ls -1 "$dir/sessions"/*_"${sid:0:8}".md 2>/dev/null | head -1)" || true
+  [ -n "$file" ] || return 0
+  turn="$(grep -cE '^### Réponse[[:space:]]*(\(.*\))?[[:space:]]*$' "$file" 2>/dev/null)" || true
+  jq -cn --arg k "$kind" --arg a "$name" --arg f "$(basename "$file")" --argjson n "${turn:-0}" --arg at "$(now)" \
+    '{ts: now | floor, at: $at, kind: $k, agent: $a, session: $f, turn: $n}' >>"$dir/launches.jsonl" 2>/dev/null || true
+}
+
 live() { herdr agent get "$(hname "$1")" >/dev/null 2>&1; }
 
 read_text() { if [ "${1:-}" = - ] || [ $# -eq 0 ]; then cat; else echo "$*"; fi; }
 
 # --- commandes -----------------------------------------------------------------
+
+view_hint() { # adresse du projet dans orch view, si l'interface tourne (port par défaut)
+  curl -fsS -m 1 "http://127.0.0.1:7700/api/projects?brief=1" >/dev/null 2>&1 && echo "interface : http://127.0.0.1:7700/$PROJ" || true
+}
 
 cmd_up() { # up [projet] [--resume] [--backend B] [--new-ws] : coordinateur du projet
   local resume=0 backend="" proj=""
@@ -305,7 +327,7 @@ cmd_up() { # up [projet] [--resume] [--backend B] [--new-ws] : coordinateur du p
   # « orch up <projet> » depuis n'importe où : nouveau workspace Herdr dédié au projet.
   # « orch up » dans le projet : onglet coord dans le workspace courant.
   if [ -n "$proj" ]; then unset ORCH_HOME; load_project "$proj"; ORCH_NEW_WS=1; else load_project; fi
-  if live "$COORD"; then herdr agent focus "$(hname "$COORD")" >/dev/null; echo "coordinateur de '$PROJ' déjà ouvert"; return; fi
+  if live "$COORD"; then herdr agent focus "$(hname "$COORD")" >/dev/null; echo "coordinateur de '$PROJ' déjà ouvert"; view_hint; return; fi
   exists "$COORD" || init_agent "$COORD" "$(agent_dir "$COORD")" "Coordonner les agents" "${backend:-$ORCH_BACKEND}"
   [ -n "$backend" ] && meta_set "$COORD" '.backend=$b' --arg b "$backend"
   cmd_index
@@ -319,6 +341,7 @@ cmd_up() { # up [projet] [--resume] [--backend B] [--new-ws] : coordinateur du p
     open_tab "$COORD" "$(agent_dir "$COORD")" 1 new
   fi
   echo "coordinateur de '$PROJ' ($(mget "$COORD" .backend)) ouvert"
+  view_hint
 }
 
 cmd_spawn() { # spawn <name> [--title T] [--summary S] [--cwd DIR] [--backend B] <prompt...|->
@@ -345,6 +368,7 @@ cmd_spawn() { # spawn <name> [--title T] [--summary S] [--cwd DIR] [--backend B]
   load_backend "$backend"
   if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
   send_prompt "$name" "$prompt" 1
+  log_launch spawn "$name"
   [ "$ORCH_BLOCKED" = 1 ] && return
   echo "agent '$name'${TITLE:+ « $TITLE »} ($backend) lancé dans un onglet Herdr. Y aller : orch focus $name"
 }
@@ -374,6 +398,7 @@ $text"
     fi
   fi
   send_prompt "$name" "$text" "$first"
+  log_launch send "$name"
   [ "$ORCH_BLOCKED" = 1 ] && return
   [ -z "$pending" ] || meta_set "$name" 'del(.pending)'
   echo "envoyé à '$name'"
@@ -401,6 +426,7 @@ cmd_reopen() {
   if [ "$REOPEN_FRESH" = 1 ]; then
     send_prompt "$name" "Reprise d'une tâche : lis $(agent_dir "$name")/summary.md puis attends mes instructions." 1
   fi
+  log_launch reopen "$name"
   echo "'$name' rouvert"
 }
 
@@ -413,6 +439,7 @@ cmd_new_session() { # new <name> [texte] : même agent, contexte vierge
   if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
   local text="${*:-Nouvelle session : lis $(agent_dir "$name")/summary.md puis attends mes instructions.}"
   send_prompt "$name" "$text" 1
+  log_launch new "$name"
   echo "nouvelle session pour '$name'"
 }
 
@@ -739,23 +766,34 @@ cmd_setup() { # setup [dossier] [--name N] [--backend B] [--no-trust]
   echo "projet '$INIT_NAME' prêt. Ensuite : orch up $INIT_NAME"
 }
 
-cmd_view() { # view [--port P] [--no-open] : interface web locale (127.0.0.1)
-  local port=7700 open=1
+cmd_view() { # view [projet] [--port P] [--no-open] : interface web locale (127.0.0.1)
+  local port=7700 open=1 proj="" home=""
   while [ $# -gt 0 ]; do case "$1" in
     --port) port="$2"; shift 2 ;;
     --no-open) open=0; shift ;;
-    *) die "usage : orch view [--port P] [--no-open]" ;;
+    -*) die "usage : orch view [projet] [--port P] [--no-open]" ;;
+    *) proj="$1"; shift ;;
   esac; done
   [[ "$port" =~ ^[0-9]+$ ]] || die "port invalide : $port"
   need python3
-  local url="http://127.0.0.1:$port"
-  if curl -fsS -m 2 "$url/api/projects" >/dev/null 2>&1; then
-    echo "orch view tourne déjà : $url"
-    [ "$open" = 1 ] && command -v xdg-open >/dev/null && xdg-open "$url" >/dev/null 2>&1 &
+  # Une adresse par projet : celle du projet nommé, sinon du projet courant (ORCH_HOME ou dossier), sinon l'accueil.
+  if [ -n "$proj" ]; then
+    [ -n "$(registry_get "$proj")" ] || die "projet inconnu : $proj (orch projects pour la liste)"
+  else
+    home="${ORCH_HOME:-$(find_home || true)}"
+    [ -n "$home" ] && [ -f "$home/config.json" ] && proj="$(jq -r '.name // empty' "$home/config.json")"
+    [ -n "$proj" ] && [ -z "$(registry_get "$proj")" ] && proj=""
+  fi
+  local url="http://127.0.0.1:$port" page
+  page="$url${proj:+/$proj}"
+  if curl -fsS -m 2 "$url/api/projects?brief=1" >/dev/null 2>&1; then
+    echo "orch view tourne déjà : $page"
+    [ "$open" = 1 ] && command -v xdg-open >/dev/null && xdg-open "$page" >/dev/null 2>&1 &
     return 0
   fi
+  [ -n "$proj" ] && echo "orch view : $page"
   if [ "$open" = 1 ] && command -v xdg-open >/dev/null; then
-    (sleep 0.7; xdg-open "$url" >/dev/null 2>&1) &
+    (sleep 0.7; xdg-open "$page" >/dev/null 2>&1) &
   fi
   ORCH_BIN="$ORCH_ROOT/bin/orch" exec python3 "$ORCH_ROOT/view/server.py" --port "$port"
 }
@@ -778,7 +816,7 @@ Setup
                                                     adopte un projet (existant ou non) : init + confiance Claude
   orch init [dossier] [--name N] [--backend B]      initialise un projet (.agents/orch/), relançable
   orch projects                                     projets enregistrés
-  orch view [--port P] [--no-open]                  interface web : lire et répondre aux agents (127.0.0.1:7700)
+  orch view [projet] [--port P] [--no-open]         interface web : lire et répondre aux agents (127.0.0.1:7700/<projet>)
   orch hooks <install|uninstall|status> [B]         hooks de journalisation (codex, gemini)
 
 Dans un projet (ou avec ORCH_HOME)

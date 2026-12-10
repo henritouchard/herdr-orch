@@ -5,6 +5,7 @@ Python 3 stdlib uniquement. Écoute sur 127.0.0.1 seulement.
 Toutes les actions passent par la CLI orch (liste d'arguments, jamais de shell).
 """
 import argparse
+from datetime import datetime
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 HERE = Path(__file__).resolve().parent
 REGISTRY = Path(os.environ.get("ORCH_REGISTRY", Path.home() / ".agents" / "orch-projects.json"))
@@ -133,28 +134,48 @@ def dict_start(p, a):
     return {"ok": True, "on": True}
 
 
+def dict_settle(pane, step=0.25, limit=8):
+    """Prompt de l'onglet une fois stable : plus d'écoute, même texte à deux lectures de suite."""
+    last, end = None, time.time() + limit
+    while time.time() < end:
+        time.sleep(step)
+        cur, listening = pane_prompt(pane)
+        if cur is not None and not listening and cur == last:
+            return cur
+        last = cur
+    return last
+
+
 def dict_finish(p, a, keep=True):
-    """Relâche la touche, attend le texte final, le retire du prompt de l'onglet et le renvoie."""
+    """Relâche la touche, attend le texte final, le retire du prompt de l'onglet et le renvoie.
+
+    Ne rend la main qu'une fois le prompt de l'onglet revenu à son état d'avant la dictée : un message
+    collé ensuite dans le terminal (orch send) ne s'ajoute donc pas au texte dicté.
+    """
     with DICT_LOCK:
         sess = DICT.pop((p, a), None)
     if not sess:
         return {"ok": True, "on": False, "text": ""}
     sess["stop"].set()
     sess["thread"].join(timeout=5)
-    last, text, end = None, None, time.time() + 8
-    while time.time() < end:      # le texte grisé devient définitif peu après le relâchement
-        time.sleep(0.25)
-        cur, listening = pane_prompt(sess["pane"])
-        if cur is not None and not listening and cur == last:
-            text = cur
+    text, clean, cur = "", False, dict_settle(sess["pane"])
+    for _ in range(4):
+        delta = dict_delta(sess, cur)
+        if not delta:
+            clean = cur is not None
             break
-        last = cur
-    delta = dict_delta(sess, text if text is not None else last)
-    n = len(delta)
-    while n > 0:                  # on rend le prompt de l'onglet tel qu'il était
-        pane_keys(sess["pane"], *(["backspace"] * min(n, 200)))
-        n -= 200
-    return {"ok": True, "on": False, "text": delta.strip() if keep else ""}
+        text, n = delta, len(delta)   # la transcription définitive peut arriver après coup : la dernière lue fait foi
+        while n > 0:
+            pane_keys(sess["pane"], *(["backspace"] * min(n, 200)))
+            n -= 200
+        cur = dict_settle(sess["pane"], step=0.15, limit=3)
+    return {"ok": True, "on": False, "text": text.strip() if keep else "", "clean": clean}
+
+
+def dict_close(p, a):
+    """Avant d'écrire dans l'onglet d'un agent : ferme une dictée restée ouverte dessus (page pas à jour, autre fenêtre)."""
+    if (p, a) in DICT:
+        dict_finish(p, a, keep=False)
 
 
 def dict_state(p, a):
@@ -266,6 +287,7 @@ def agent_entry(home, d, live, proj):
         "imported": bool(m.get("imported")),
         "sessions": len(sessions),
         "topics": topics_of(read(d / "summary.md")),
+        "asks": agent_question(d, proj, name, m, live.get(f"{proj}-{name}")) is not None,
     }
 
 
@@ -339,12 +361,12 @@ def parse_session(text):
         m = re.match(r"^(Début|Session|cwd)\s*:\s*(.*)$", l)
         if m:
             info[m.group(1)] = m.group(2)
-    return {"title": title, "started": info.get("Début", ""), "entries": entries,
+    return {"title": title, "started": info.get("Début", ""), "sid": info.get("Session", ""), "entries": entries,
             "intro": "\n".join(l for l in head if not l.startswith("# ") and not re.match(r"^(Début|Session|cwd)\s*:", l)).strip()}
 
 
 def dir_mtime(d):
-    paths = [d / "meta.json", d / "summary.md"]
+    paths = [d / "meta.json", d / "summary.md", d / "launches.jsonl"]
     if (d / "sessions").is_dir():
         paths += list((d / "sessions").glob("*.md"))
     return max((p.stat().st_mtime for p in paths if p.exists()), default=0)
@@ -358,6 +380,7 @@ def dir_mtime(d):
 SID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 ACT_CACHE = {}  # chemin du transcript -> (signature, activité)
+QUEUE_CACHE = {}  # chemin du transcript -> (octets déjà lus, file d'attente à cet endroit)
 ACT_ITEMS = 150
 ACT_TAIL, ACT_TAIL_MAX = 256 * 1024, 16 * 1024 * 1024
 
@@ -403,13 +426,15 @@ def transcript_turn(path, size):
             lines = lines[1:]  # première ligne incomplète
         recs = []
         for raw in lines:
-            if not any(t in raw for t in (b'"type":"user"', b'"type":"assistant"', b'"type":"system"')):
+            if not any(t in raw for t in (b'"type":"user"', b'"type":"assistant"', b'"type":"system"', b'"queued_command"')):
                 continue
             try:
                 o = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(o, dict) and o.get("type") in ("user", "assistant", "system") and not o.get("isSidechain"):
+            if not isinstance(o, dict) or o.get("isSidechain"):
+                continue
+            if o.get("type") in ("user", "assistant", "system") or queued_prompt(o) is not None:
                 recs.append(o)
         i = next((i for i in range(len(recs) - 1, -1, -1) if is_turn_start(recs[i])), None)
         if i is not None:
@@ -417,6 +442,53 @@ def transcript_turn(path, size):
         if start == 0 or n >= ACT_TAIL_MAX:
             return None, recs, start > 0
         n *= 4
+
+
+def queued_prompt(o):
+    """Texte d'un message en file que Claude Code vient de remettre à l'agent en plein tour."""
+    att = o.get("attachment") if o.get("type") == "attachment" else None
+    if isinstance(att, dict) and att.get("type") == "queued_command" and isinstance(att.get("prompt"), str):
+        return att["prompt"]
+    return None
+
+
+def transcript_queue(path, size):
+    """Messages envoyés pendant que l'agent travaillait et qu'il n'a pas encore lus.
+
+    Claude Code note chaque mouvement de sa file : enqueue à l'envoi, remove quand le message est
+    remis à l'agent en plein tour (après l'outil en cours), dequeue quand il ouvre le tour suivant.
+    Le hook d'orch, lui, journalise le prompt dès l'envoi. Lecture incrémentale : seule la suite
+    du fichier est relue à chaque appel.
+    """
+    off, queue = QUEUE_CACHE.get(str(path)) or (0, [])
+    if off > size:
+        off, queue = 0, []
+    queue = list(queue)
+    with open(path, "rb") as f:
+        f.seek(off)
+        data = f.read(size - off)
+    end = data.rfind(b"\n") + 1  # la dernière ligne peut être en cours d'écriture
+    for raw in data[:end].split(b"\n"):
+        if b'"type":"queue-operation"' not in raw:
+            continue
+        try:
+            o = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(o, dict) or o.get("type") != "queue-operation":
+            continue
+        op, c = o.get("operation"), o.get("content")
+        if op == "enqueue":
+            queue.append(c if isinstance(c, str) else "")
+        elif op == "dequeue":
+            del queue[:1]
+        elif op == "remove" and c in queue:
+            queue.remove(c)
+        elif op == "popAll":
+            queue.clear()
+    QUEUE_CACHE[str(path)] = (off + end, queue)
+    # Les notifications de tâche de fond passent par la même file : ce ne sont pas des messages.
+    return [clip(q, 20000) for q in queue if not q.startswith("<task-notification")]
 
 
 def tool_brief(inp):
@@ -443,6 +515,11 @@ def transcript_activity(path):
     first, recs, truncated = transcript_turn(path, st.st_size)
     items, tools = [], {}
     for o in recs:
+        qp = queued_prompt(o)
+        if qp is not None:
+            # Message lu en plein tour : repère pour rattacher la suite de l'activité à ce message.
+            items.append({"k": "prompt", "text": clip(qp, 2000)})
+            continue
         content = (o.get("message") or {}).get("content")
         if not isinstance(content, list):
             continue
@@ -466,7 +543,8 @@ def transcript_activity(path):
                 it["state"] = "err" if x.get("is_error") else "ok"
                 it["result"] = result_text(x.get("content"))
     act = {"source": "transcript", "sig": sig, "started": (first or {}).get("timestamp", ""),
-           "skipped": max(0, len(items) - ACT_ITEMS) or (1 if truncated else 0), "items": items[-ACT_ITEMS:]}
+           "skipped": max(0, len(items) - ACT_ITEMS) or (1 if truncated else 0), "items": items[-ACT_ITEMS:],
+           "queued": transcript_queue(path, st.st_size)}
     ACT_CACHE[str(path)] = (sig, act)
     return act
 
@@ -485,6 +563,396 @@ def read_screen(p, a):
         if "agent_not_idle" not in (r.stdout + r.stderr):
             break
     return None
+
+
+# --- question à choix (AskUserQuestion) -------------------------------------------------
+# La question vient du transcript : l'appel d'outil y est écrit dès que Claude Code affiche
+# la question, avec ses champs (questions[], header, options[{label, description}],
+# multiSelect), et son résultat seulement une fois la réponse donnée. La réponse part en
+# touches dans l'onglet Herdr, comme le ferait l'humain, mais l'écran est relu à chaque
+# étape : au moindre écart avec ce qui est attendu, on s'arrête sans valider.
+#
+# Écran de Claude Code (relevé sur 2.1.337) : choix unique, le chiffre de l'option valide et
+# passe à la suite ; choix multiple, le chiffre coche ou décoche tant que le curseur est sur
+# une option, puis Entrée sur « Next » / « Submit » ; saisie libre sur la ligne qui suit les
+# options (« Type something ») ; puis un écran « Review your answers » dès qu'il y a
+# plusieurs questions ou un choix multiple.
+
+Q_CACHE = {}   # chemin du transcript -> (signature, question en attente ou None)
+Q_LOCKS = {}   # (projet, agent) -> verrou : une seule réponse à la fois
+Q_LOCKS_LOCK = threading.Lock()
+Q_ROW_RE = re.compile(r"^(❯| ) (\d)\.\s+(?:\[(✔| )\]\s?)?(.*)$")   # le numéro est en colonne 2, les descriptions plus loin
+Q_NAV_RE = re.compile(r"^\s*(❯)?\s*(Next|Submit)\s*$")
+Q_CHAT_RE = re.compile(r"^\s*(❯\s*)?\d\.\s+Chat about this\s*$")
+Q_PRISTINE = "Typesomething"
+
+
+def pending_question(path):
+    """Dernier AskUserQuestion du tour en cours resté sans résultat, ou None."""
+    st = path.stat()
+    sig = f"{st.st_size}:{st.st_mtime_ns}"
+    hit = Q_CACHE.get(str(path))
+    if hit and hit[0] == sig:
+        return hit[1]
+    # Tant que la question attend, son appel d'outil est tout à la fin du transcript.
+    with open(path, "rb") as f:
+        f.seek(max(0, st.st_size - ACT_TAIL))
+        if b'"name":"AskUserQuestion"' not in f.read():
+            Q_CACHE[str(path)] = (sig, None)
+            return None
+    _, recs, _ = transcript_turn(path, st.st_size)
+    asked, done = [], set()
+    for o in recs:
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for x in content:
+            if not isinstance(x, dict):
+                continue
+            if x.get("type") == "tool_use" and x.get("name") == "AskUserQuestion":
+                asked.append(x)
+            elif x.get("type") == "tool_result":
+                done.add(x.get("tool_use_id"))
+    q = None
+    if asked and asked[-1].get("id") not in done:
+        q = clean_question(asked[-1])
+    Q_CACHE[str(path)] = (sig, q)
+    return q
+
+
+def clean_question(tool_use):
+    inp = tool_use.get("input") if isinstance(tool_use.get("input"), dict) else {}
+    qs, simple = [], True
+    for q in inp.get("questions") if isinstance(inp.get("questions"), list) else []:
+        if not isinstance(q, dict) or not isinstance(q.get("question"), str):
+            return None
+        opts = []
+        for o in q.get("options") if isinstance(q.get("options"), list) else []:
+            if not isinstance(o, dict) or not isinstance(o.get("label"), str):
+                return None
+            # Une option avec aperçu change la disposition de l'écran : pas de réponse par touches.
+            simple = simple and not o.get("preview")
+            opts.append({"label": o["label"], "description": o["description"] if isinstance(o.get("description"), str) else ""})
+        qs.append({"question": q["question"], "header": q["header"] if isinstance(q.get("header"), str) else "",
+                   "multi": q.get("multiSelect") is True, "options": opts})
+    if not qs:
+        return None
+    simple = simple and len(qs) <= 4 and all(1 <= len(q["options"]) <= 8 for q in qs)
+    return {"id": str(tool_use.get("id", "")), "questions": qs, "simple": simple}
+
+
+def agent_question(d, p, a, meta, live):
+    """Question en attente d'un agent à l'onglet ouvert (backend claude), sinon None.
+
+    Deux sources : question.json, écrit par le hook PreToolUse d'orch (agents lancés depuis qu'il
+    existe), sinon le transcript, où Claude Code n'écrit pas toujours l'appel avant la réponse.
+    Dans les deux cas l'écran de l'onglet doit montrer une question : c'est ce qui la fait
+    disparaître dès qu'elle est répondue ou annulée dans le terminal.
+    L'état Herdr ne sert pas de critère : il passe de « blocked » à « done » sur l'écran de relecture.
+    """
+    if not live or meta.get("backend") != "claude":
+        return None
+    q = None
+    hook = read_json(d / "question.json")
+    if isinstance(hook.get("id"), str) and isinstance(hook.get("input"), dict):
+        q = clean_question(hook)
+    if q is None:
+        try:
+            path = claude_transcript(meta.get("session_id"))
+            q = pending_question(path) if path else None
+        except OSError:
+            q = None
+    if q is None:
+        return None
+    try:
+        r = subprocess.run(["herdr", "agent", "read", f"{p}-{a}", "--source", "visible"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    s = Screen(r.stdout) if r.returncode == 0 else None
+    return q if s and (s.rows or s.review) else None
+
+
+def nows(s):
+    """Texte sans espaces ni filets : l'écran coupe les lignes longues où il veut."""
+    return re.sub(r"[\s│─]+", "", s)
+
+
+class Screen:
+    """Écran de question lu dans l'onglet : lignes d'options, curseur, cases cochées."""
+
+    def __init__(self, text):
+        self.lines = [l.rstrip() for l in text.replace("\r", "").split("\n")]
+        self.rows, self.nav, self.review, self.above = [], None, None, ""
+        L = self.lines
+        sub = next((i for i in range(len(L) - 1, -1, -1) if re.match(r"^\s*(❯)?\s*1\.\s+Submit answers\s*$", L[i])), None)
+        chat = next((i for i in range(len(L) - 1, -1, -1) if Q_CHAT_RE.match(L[i])), None)
+        if sub is not None and (chat is None or sub > chat):
+            top = next((i for i in range(sub, -1, -1) if "Review your answers" in L[i]), None)
+            if top is not None:
+                ans, cur = [], None
+                for l in L[top + 1:sub]:
+                    s = l.strip().lstrip("│").strip()
+                    if s.startswith("→"):
+                        cur = [s[1:]]; ans.append(cur)
+                    elif s.startswith("●"):
+                        cur = None
+                    elif cur is not None:
+                        cur.append(s)
+                self.review = {"answers": [nows("".join(x)) for x in ans], "cursor": "❯" in L[sub]}
+            return
+        if chat is None:
+            return
+        first = next((i for i in range(chat - 1, max(-1, chat - 80), -1) if re.match(r"^(❯| ) 1\.\s", L[i])), None)
+        if first is None:
+            return
+        self.above = nows("".join(L[max(0, first - 15):first]))
+        for l in L[first:chat]:
+            m = Q_NAV_RE.match(l)
+            if m and self.rows:
+                self.nav = {"cursor": bool(m.group(1))}
+                continue
+            m = Q_ROW_RE.match(l)
+            if m and int(m.group(2)) == len(self.rows) + 1 and self.nav is None:
+                self.rows.append({"cursor": m.group(1) == "❯", "checked": m.group(3) == "✔",
+                                  "box": m.group(3) is not None, "text": m.group(4)})
+            elif self.rows:
+                self.rows[-1]["text"] += "\n" + l
+
+    def shows(self, q):
+        """La question q est-elle celle affichée, avec ses options dans l'ordre ?"""
+        n = len(q["options"])
+        if len(self.rows) != n + 1 or not self.above.endswith(nows(q["question"])):
+            return False
+        if (self.nav is not None) != q["multi"] or any(r["box"] != q["multi"] for r in self.rows):
+            return False
+        for r, o in zip(self.rows, q["options"]):
+            head = nows(r["text"].split("\n")[0])
+            if not head or not nows(o["label"]).startswith(head):
+                return False
+        return True
+
+    def cursor(self):
+        """Rang de la ligne sous le curseur : 0..n-1 options, n saisie libre, n+1 Next/Submit."""
+        if self.nav and self.nav["cursor"]:
+            return len(self.rows)
+        return next((i for i, r in enumerate(self.rows) if r["cursor"]), None)
+
+    def other(self):
+        return nows(self.rows[-1]["text"]) if self.rows else ""
+
+
+class AnswerStop(Exception):
+    pass
+
+
+class Answerer:
+    def __init__(self, d, p, a, pane, path, q):
+        self.dir, self.name, self.pane, self.path, self.q = d, f"{p}-{a}", pane, path, q
+        self.s = None
+
+    def read(self):
+        try:
+            r = subprocess.run(["herdr", "agent", "read", self.name, "--source", "visible"],
+                               capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            raise AnswerStop("herdr ne répond pas")
+        if r.returncode != 0:
+            raise AnswerStop("écran de l'onglet illisible")
+        self.s = Screen(r.stdout)
+        return self.s
+
+    def wait(self, cond, what, timeout=3.0):
+        """Relit l'écran jusqu'à ce que cond(écran) soit vrai ; sinon on s'arrête là."""
+        end = time.time() + timeout
+        while True:
+            s = self.read()
+            if cond(s):
+                return s
+            if time.time() > end:
+                raise AnswerStop(f"l'écran du terminal ne montre pas ce qui était attendu ({what})")
+            time.sleep(0.08)
+
+    def keys(self, *keys):
+        try:
+            r = subprocess.run(["herdr", "agent", "send-keys", self.name, *keys], capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            raise AnswerStop("herdr ne répond pas")
+        if r.returncode != 0:
+            raise AnswerStop("touches refusées par herdr")
+
+    def type(self, text):
+        try:
+            r = subprocess.run(["herdr", "pane", "send-text", self.pane, text], capture_output=True, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            raise AnswerStop("herdr ne répond pas")
+        if r.returncode != 0:
+            raise AnswerStop("texte refusé par herdr")
+
+    def move(self, q, target):
+        """Amène le curseur sur la ligne target, une flèche à la fois, en vérifiant."""
+        for _ in range(12):
+            c = self.s.cursor()
+            if c is None:
+                raise AnswerStop("curseur introuvable à l'écran")
+            if c == target:
+                return
+            self.keys("down" if c < target else "up")
+            self.wait(lambda s, c=c: s.shows(q) and s.cursor() not in (None, c), "déplacement du curseur")
+        raise AnswerStop("curseur impossible à placer")
+
+    def resolved(self):
+        """Réponses reçues par l'agent : notées par le hook PostToolUse, ou lues dans le transcript."""
+        got = read_json(self.dir / "question-answer.json")
+        if got.get("id") == self.q["id"]:
+            res = got.get("response")
+            return res["answers"] if isinstance(res, dict) and isinstance(res.get("answers"), dict) else {}
+        if not self.path:
+            return None
+        try:
+            with open(self.path, "rb") as f:
+                f.seek(max(0, self.path.stat().st_size - 512 * 1024))
+                tail = f.read().split(b"\n")
+        except OSError:
+            return None
+        for raw in reversed(tail):
+            if self.q["id"].encode() in raw and b'"tool_result"' in raw:
+                try:
+                    o = json.loads(raw)
+                except ValueError:
+                    return None
+                res = o.get("toolUseResult")
+                return res.get("answers") if isinstance(res, dict) and isinstance(res.get("answers"), dict) else {}
+        return None
+
+    def run(self, answers):
+        qs = self.q["questions"]
+        # Départ : la première question doit être à l'écran (← y ramène si l'humain a avancé dans le terminal).
+        for _ in range(len(qs) + 2):
+            s = self.read()
+            if s.shows(qs[0]):
+                break
+            if not (s.review or any(s.shows(q) for q in qs[1:])):
+                raise AnswerStop("l'écran du terminal ne montre pas la question")
+            self.keys("left")
+            time.sleep(0.25)
+        else:
+            raise AnswerStop("impossible de revenir à la première question")
+        expect = []
+        for i, (q, ans) in enumerate(zip(qs, answers)):
+            n, picks, other = len(q["options"]), ans["picks"], ans["other"]
+            self.wait(lambda s: s.shows(q), f"question {i + 1}")
+            if q["multi"]:
+                # Les chiffres ne cochent que si le curseur est sur une option.
+                if self.s.cursor() is None or self.s.cursor() >= n:
+                    self.move(q, n - 1)
+                for k in range(n + 1):
+                    want = k in picks if k < n else False
+                    if k == n and other and self.s.other() == nows(other):
+                        want = True
+                    if self.s.rows[k]["checked"] != want:
+                        self.keys(str(k + 1))
+                        self.wait(lambda s: s.shows(q) and s.rows[k]["checked"] == want, f"case {k + 1}")
+                if other and self.s.other() != nows(other):
+                    if not self.s.other().startswith(Q_PRISTINE):
+                        raise AnswerStop("la saisie libre du terminal contient déjà un autre texte")
+                    self.move(q, n)
+                    self.type(other)
+                    s = self.wait(lambda s: s.shows(q) and s.other() == nows(other), "texte libre")
+                    if not s.rows[n]["checked"]:
+                        self.keys("enter")
+                        self.wait(lambda s: s.shows(q) and s.rows[n]["checked"], "case du texte libre")
+                self.move(q, n + 1)
+                s = self.read()
+                ok = s.shows(q) and all(r["checked"] == (k in picks) for k, r in enumerate(s.rows[:n])) \
+                    and s.rows[n]["checked"] == bool(other) and (not other or s.other() == nows(other))
+                if not ok:
+                    raise AnswerStop("les cases cochées ne correspondent pas au choix")
+                self.keys("enter")
+                labels = [q["options"][k]["label"] for k in sorted(picks)]
+                # Le récapitulatif met le texte libre entre guillemets quand il suit d'autres choix.
+                expect.append({nows(", ".join(labels + [x])) for x in (other, f'"{other}"')} if other else {nows(", ".join(labels))})
+            elif other:
+                if not self.s.other().startswith(Q_PRISTINE):
+                    raise AnswerStop("la saisie libre du terminal contient déjà un autre texte")
+                self.keys(str(n + 1))
+                self.wait(lambda s: s.shows(q) and s.cursor() == n, "saisie libre")
+                self.type(other)
+                self.wait(lambda s: s.shows(q) and s.cursor() == n and s.other() == nows(other), "texte libre")
+                self.keys("enter")
+                expect.append({nows(other), nows(f'"{other}"')})
+            else:
+                self.keys(str(picks[0] + 1))
+                expect.append({nows(q["options"][picks[0]]["label"])})
+            time.sleep(0.15)
+        # Suite : écran de relecture (plusieurs questions ou choix multiple), ou réponse déjà partie.
+        end = time.time() + 4
+        while time.time() < end:
+            if self.resolved() is not None:
+                break
+            s = self.read()
+            if s.review:
+                if len(s.review["answers"]) != len(expect) or not all(x in e for x, e in zip(s.review["answers"], expect)):
+                    raise AnswerStop("le récapitulatif du terminal ne correspond pas aux réponses choisies : rien n'a été validé")
+                if not s.review["cursor"]:
+                    raise AnswerStop("le récapitulatif n'est pas sur « Submit answers » : rien n'a été validé")
+                self.keys("enter")
+                break
+            time.sleep(0.1)
+        end = time.time() + 6
+        while time.time() < end:
+            got = self.resolved()
+            if got is not None:
+                return got
+            time.sleep(0.15)
+        return None
+
+
+def answer_question(d, p, a, meta, qid, answers):
+    name = f"{p}-{a}"
+    if meta.get("backend") != "claude":
+        raise ApiError(400, "réponse par pop-up : backend claude seulement")
+    path = claude_transcript(meta.get("session_id"))
+    q = agent_question(d, p, a, meta, True)
+    if not q or q["id"] != qid:
+        return {"ok": False, "gone": True, "message": "Cette question n'attend plus de réponse."}
+    if not q["simple"]:
+        return {"ok": False, "message": "Cette question a une forme que la pop-up ne sait pas remplir."}
+    qs = q["questions"]
+    if not isinstance(answers, list) or len(answers) != len(qs):
+        raise ApiError(400, "réponses invalides")
+    clean = []
+    for qq, ans in zip(qs, answers):
+        picks = ans.get("picks") if isinstance(ans, dict) else None
+        other = ans.get("other") if isinstance(ans, dict) else None
+        other = other.strip() if isinstance(other, str) else ""
+        if not isinstance(picks, list) or not all(isinstance(k, int) and not isinstance(k, bool) and 0 <= k < len(qq["options"]) for k in picks):
+            raise ApiError(400, "réponses invalides")
+        picks = sorted(set(picks))
+        if len(other) > 300 or any(ord(c) < 32 or ord(c) == 127 for c in other):
+            raise ApiError(400, "texte libre : 300 caractères au plus, sur une seule ligne")
+        if qq["multi"]:
+            if not picks and not other:
+                raise ApiError(400, f"aucune réponse pour « {qq['header'] or qq['question']} »")
+        elif len(picks) + bool(other) != 1:
+            raise ApiError(400, f"une seule réponse pour « {qq['header'] or qq['question']} »")
+        clean.append({"picks": picks, "other": other})
+    pane = herdr_json("agent", "get", name).get("agent", {}).get("pane_id")
+    if not pane:
+        return {"ok": False, "message": "onglet fermé"}
+    with Q_LOCKS_LOCK:
+        lock = Q_LOCKS.setdefault((p, a), threading.Lock())
+    if not lock.acquire(blocking=False):
+        return {"ok": False, "message": "une réponse est déjà en cours d'envoi"}
+    try:
+        got = Answerer(d, p, a, pane, path, q).run(clean)
+    except AnswerStop as e:
+        return {"ok": False, "message": f"Réponse non validée : {e}."}
+    finally:
+        lock.release()
+    if got is None:
+        return {"ok": True, "confirmed": False, "message": "Réponse envoyée (confirmation de l'agent pas encore lue)."}
+    return {"ok": True, "confirmed": True, "answers": got}
 
 
 # --- ligne d'état : contexte et git -----------------------------------------------------
@@ -731,11 +1199,149 @@ def claude_commands(cwd):
     return {"supported": True, "partial": init is None, "cwd": cwd, "commands": out}
 
 
+# --- agents lancés depuis une conversation -------------------------------------------------
+# Bouton de marge d'orch view : à quel tour l'agent a lancé ou relancé quel autre agent.
+# Source : launches.jsonl, écrit par orch à chaque spawn / send / new / reopen fait par un agent
+# (log_launch dans bin/orch). Pour les tours d'avant ce journal, repli sur le transcript Claude
+# Code : commandes Bash « orch spawn|send|new|reopen <nom> », rattachées à la réponse du tour.
+
+LAUNCH_KINDS = ("spawn", "new", "reopen", "send")   # du plus fort au plus faible, un bouton par agent
+LAUNCH_CMD_RE = re.compile(r"""(?:^|[;&|(\n])\s*(?:\w+=\S*\s+)*orch\s+(spawn|send|new|reopen)\s+["']?([a-z][a-z0-9_-]*)""")
+HEREDOC_RE = re.compile(r"""<<-?\s*(["']?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)""", re.S)
+LAUNCH_CACHE = {}  # chemin du transcript -> (signature, tours)
+
+
+def launch_journal(d):
+    out = []
+    for line in read(d / "launches.jsonl").splitlines():
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        if (isinstance(o, dict) and o.get("kind") in LAUNCH_KINDS and isinstance(o.get("agent"), str)
+                and isinstance(o.get("session"), str) and isinstance(o.get("turn"), int)
+                and isinstance(o.get("ts"), (int, float))):
+            out.append(o)
+    return out
+
+
+def iso_ts(s):
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def transcript_launches(path):
+    """Tours du transcript : [(texte de la réponse finale ou None si en cours, [(ts, kind, agent)])]."""
+    st = path.stat()
+    sig = f"{st.st_size}:{st.st_mtime_ns}"
+    hit = LAUNCH_CACHE.get(str(path))
+    if hit and hit[0] == sig:
+        return hit[1]
+    turns, cur, calls, last = [], [], {}, ""
+    with open(path, "rb") as f:
+        for raw in f:
+            if not any(t in raw for t in (b'"type":"assistant"', b'"type":"system"', b'"is_error":true')):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(o, dict) or o.get("isSidechain"):
+                continue
+            if o.get("type") == "system":
+                if o.get("subtype") == "turn_duration":   # fin de tour : le hook journalise la réponse
+                    if cur:
+                        turns.append((last, cur))
+                    cur, last = [], ""
+                continue
+            content = (o.get("message") or {}).get("content")
+            if not isinstance(content, list):
+                continue
+            for x in content:
+                if not isinstance(x, dict):
+                    continue
+                if o.get("type") == "assistant" and x.get("type") == "text" and (x.get("text") or "").strip():
+                    last = x["text"]
+                elif o.get("type") == "assistant" and x.get("type") == "tool_use" and x.get("name") == "Bash":
+                    cmd = (x.get("input") or {}).get("command") if isinstance(x.get("input"), dict) else None
+                    if isinstance(cmd, str) and "orch" in cmd:
+                        found = [(iso_ts(o.get("timestamp")), m.group(1), m.group(2))
+                                 for m in LAUNCH_CMD_RE.finditer(HEREDOC_RE.sub("", cmd))]
+                        calls[x.get("id")] = found
+                        cur += found
+                elif x.get("type") == "tool_result" and x.get("is_error") and x.get("tool_use_id") in calls:
+                    bad = calls.pop(x["tool_use_id"])   # commande en échec : rien n'a été lancé
+                    cur = [c for c in cur if c not in bad]
+    if cur:
+        turns.append((None, cur))
+    LAUNCH_CACHE[str(path)] = (sig, turns)
+    return turns
+
+
+def add_launches(home, d, sessions):
+    """Pose sur chaque réponse « links » (agents lancés pendant son tour) et, par session, « pending »
+    (lancés pendant le tour en cours, réponse pas encore journalisée). Agents existants seulement."""
+    journal = launch_journal(d)
+    since = min((o["ts"] for o in journal), default=float("inf"))
+    titles = {}
+
+    def title(a):   # None si l'agent n'existe pas dans le projet
+        if a not in titles:
+            m = read_json(home / "agents" / a / "meta.json", None) if AGENT_RE.match(a) and a != d.name else None
+            titles[a] = m.get("title") or "" if isinstance(m, dict) and m else None
+        return titles[a]
+
+    def links(found):
+        best = {}
+        for kind, a in found:
+            if title(a) is not None and (a not in best or LAUNCH_KINDS.index(kind) < LAUNCH_KINDS.index(best[a])):
+                best[a] = kind
+        return [{"a": a, "kind": k, "title": title(a)} for a, k in best.items()]
+
+    norm = lambda t: re.sub(r"\s+", " ", t or "").strip()
+    for s in sessions:
+        answers = [e for e in s["entries"] if e["role"] == "agent"]
+        per, pending = {}, []
+        for o in journal:
+            if o["session"] == s["file"]:
+                if o["turn"] < len(answers):
+                    per.setdefault(o["turn"], []).append((o["kind"], o["agent"]))
+                elif o["turn"] == len(answers):
+                    pending.append((o["kind"], o["agent"]))
+        # Tours d'avant le journal : transcript, rattaché à la réponse de même texte.
+        sid = s.pop("sid", "")
+        try:
+            path = claude_transcript(sid)
+            turns = transcript_launches(path) if path else []
+        except OSError:
+            turns = []
+        k = 0
+        for text, found in turns:
+            found = [(kind, a) for ts, kind, a in found if ts < since]
+            if not found:
+                continue
+            if text is None:
+                pending += found
+                continue
+            i = next((i for i in range(k, len(answers)) if norm(answers[i]["text"]) == norm(text)), None)
+            if i is not None:
+                per.setdefault(i, []).extend(found)
+                k = i
+        for i, found in per.items():
+            answers[i]["links"] = links(found)
+        s["pending"] = links(pending)
+
+
 # --- actions via la CLI orch ---------------------------------------------------------
 
 def run_orch(root, home, args, stdin=None, project=None, timeout=180):
     env = dict(os.environ, ORCH_HOME=str(home), HERDR_ENV="1")
     env.pop("HERDR_WORKSPACE_ID", None)
+    # Le serveur peut avoir été lancé depuis l'onglet d'un agent : un envoi fait ici vient de
+    # l'humain, pas de cet agent (voir log_launch dans bin/orch).
+    env.pop("ORCH_AGENT", None)
     if project:
         # Les onglets d'agents vont dans le workspace Herdr du projet. S'il n'existe pas,
         # « orch up » le crée (avec le coordinateur) : sinon l'onglet atterrirait dans le
@@ -795,6 +1401,34 @@ STATIC = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
 }
 
+# Une adresse par projet : /<projet> sert la page limitée à ce projet, l'agent choisi est dans le
+# fragment (/<projet>#/<agent>). Tout ce qui est sous /api/ reste à l'API : un projet nommé « api »
+# a bien sa page à /api, seul le raccourci /api/<agent> n'existe pas pour lui.
+
+
+def page_route(path):
+    """Pour un chemin hors API : ("page", statut) ou ("redirect", adresse)."""
+    try:
+        parts = [unquote(x, errors="strict") for x in path.split("/")[1:]]
+    except UnicodeDecodeError:
+        return "page", 404
+    if parts and parts[-1] == "":
+        parts.pop()                      # barre finale
+    if not parts or len(parts) > 2 or any("/" in x for x in parts):
+        return "page", 404
+    name, reg = parts[0], registry()
+    if name not in reg and name.lower() in reg:
+        name = name.lower()              # /Mon-Projet -> /mon-projet
+    if not PROJ_RE.match(name) or name not in reg:
+        return "page", 404               # la page affiche le message et la liste des projets
+    if len(parts) == 2:                  # /<projet>/<agent> : raccourci vers /<projet>#/<agent>
+        if not AGENT_RE.match(parts[1]):
+            return "page", 404
+        return "redirect", f"/{name}#/{quote(parts[1])}"
+    if path != f"/{name}":
+        return "redirect", f"/{name}"
+    return "page", 200
+
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "orch-view"
@@ -823,10 +1457,22 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         try:
-            if u.path in STATIC:
-                name, ctype = STATIC[u.path]
+            status = 200
+            is_api = u.path.startswith("/api/") and u.path != "/api/"
+            if u.path not in STATIC and not is_api:
+                kind, val = page_route(u.path)
+                if kind == "redirect":
+                    self.send_response(302)
+                    self.send_header("Location", val)
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                status = val
+            if u.path in STATIC or not is_api:
+                name, ctype = STATIC.get(u.path, STATIC["/"])
                 body = (HERE / name).read_bytes()
-                self.send_response(200)
+                self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Security-Policy",
@@ -836,7 +1482,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
                 return
             if u.path == "/api/projects":
-                return self.send_json(200, self.api_projects())
+                return self.send_json(200, self.api_projects(q.get("p"), q.get("brief") == "1"))
             if u.path == "/api/project":
                 return self.send_json(200, self.api_project(q.get("p")))
             if u.path == "/api/agent":
@@ -881,6 +1527,7 @@ class Handler(BaseHTTPRequestHandler):
                 agent_dir(home, a)
                 if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
                     raise ApiError(400, "message vide ou trop long")
+                dict_close(p, a)   # sinon le message s'ajouterait au texte dicté encore dans le prompt du terminal
                 return self.send_json(200, run_orch(root, home, ["send", a, "-"], stdin=text, project=p))
             if path == "/api/dictate":
                 a, action = data.get("a"), data.get("action")
@@ -912,6 +1559,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ApiError(400, f"{k} invalide")
                     if v.strip():
                         opts += [f"--{k}", v.strip()]
+                dict_close(p, COORD)   # dictée de « Nouvel agent » : elle passe par l'onglet du coordinateur
                 return self.send_json(200, run_orch(root, home, ["spawn", a, *opts, "-"], stdin=text, project=p))
             if path == "/api/keys":
                 a = data.get("a"); agent_dir(home, a)
@@ -923,7 +1571,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not keys and not text:
                     raise ApiError(400, "rien à envoyer")
                 args = ["keys", a] + (["--text", text] if text else []) + keys
+                dict_close(p, a)
                 return self.send_json(200, run_orch(root, home, args, timeout=15))
+            if path == "/api/answer":
+                a = data.get("a")
+                d = agent_dir(home, a)
+                return self.send_json(200, answer_question(d, p, a, read_json(d / "meta.json"), data.get("id"), data.get("answers")))
             if path == "/api/up":
                 return self.send_json(200, run_orch(root, home, ["up", p]))
             return self.send_json(404, {"error": "introuvable"})
@@ -932,14 +1585,28 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- API ---
 
-    def api_projects(self):
-        live = herdr_live()
+    def api_projects(self, only=None, brief=False):
+        """Projets et leurs agents. only : un seul projet (page /<projet>), les autres ne sont pas lus.
+        brief : noms et nombre d'agents seulement (page d'accueil), sans interroger Herdr."""
+        reg = registry()
+        if only is not None:
+            if not isinstance(only, str) or not PROJ_RE.match(only):
+                raise ApiError(400, f"nom de projet invalide : {only}")
+            if only not in reg:
+                raise ApiError(404, f"projet inconnu : {only}")
+            reg = {only: reg[only]}
+        live = {} if brief else herdr_live()
         out = []
-        for name, root in sorted(registry().items()):
+        for name, root in sorted(reg.items()):
             home = Path(root) / ".agents" / "orch"
             ok = (home / "config.json").is_file() and PROJ_RE.match(name) is not None
-            out.append({"name": name, "root": root, "ok": ok,
-                        "agents": list_agents(home, name, live) if ok else []})
+            if brief:
+                n = sum(1 for d in (home / "agents").iterdir() if (d / "meta.json").is_file()) \
+                    if ok and (home / "agents").is_dir() else 0
+                out.append({"name": name, "root": root, "ok": ok, "count": n})
+            else:
+                out.append({"name": name, "root": root, "ok": ok,
+                            "agents": list_agents(home, name, live) if ok else []})
         return {"projects": out}
 
     def api_project(self, p):
@@ -955,7 +1622,8 @@ class Handler(BaseHTTPRequestHandler):
         mtime = dir_mtime(d)
         live = herdr_live().get(f"{p}-{a}")
         meta = read_json(d / "meta.json")
-        base = {"name": a, "mtime": mtime, "live": live, "status": meta.get("status", "?")}
+        base = {"name": a, "mtime": mtime, "live": live, "status": meta.get("status", "?"),
+                "question": agent_question(d, p, a, meta, live)}
         try:
             if since is not None and float(since) >= mtime:
                 return {**base, "unchanged": True}
@@ -968,6 +1636,7 @@ class Handler(BaseHTTPRequestHandler):
                 s["file"] = f.name
                 s["imported"] = f.name.endswith("_import.md")
                 sessions.append(s)
+        add_launches(home, d, sessions)
         meta.pop("pane", None)
         return {**base, "meta": meta, "summary": read(d / "summary.md"),
                 "prompt": read(d / "prompt.md"), "sessions": sessions}

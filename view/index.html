@@ -39,6 +39,18 @@ code, pre, .mono { font-family: ui-monospace, "JetBrains Mono", "Fira Code", Men
 aside { background: var(--side); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
 aside header { padding: 14px 14px 8px; display: flex; align-items: center; gap: 8px; }
 aside header h1 { font-size: 15px; margin: 0; flex: 1; letter-spacing: .02em; }
+aside header a { color: var(--muted); font-size: 12px; text-decoration: none; }
+aside header a:hover { color: var(--accent); }
+/* accueil (/) : liste des projets, sans barre latérale */
+body.home { grid-template-columns: 1fr; }
+body.home aside { display: none; }
+.home-list { max-width: 720px; margin: 6vh auto 0; }
+.home-list .err { color: var(--muted); border: 1px solid var(--line); border-left: 3px solid var(--accent); border-radius: 7px; padding: 8px 12px; margin-bottom: 14px; }
+.home-proj { display: flex; align-items: baseline; gap: 12px; padding: 10px 14px; margin-top: 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: inherit; text-decoration: none; }
+.home-proj:hover { border-color: var(--accent); }
+.home-proj b { min-width: 9em; }
+.home-proj .root { flex: 1; color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.home-proj .n { color: var(--muted); font-size: 13px; white-space: nowrap; }
 #filter { margin: 0 12px 8px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); }
 #tree { overflow: auto; flex: 1; padding: 0 6px 16px; }
 .proj { margin-top: 6px; }
@@ -48,6 +60,10 @@ aside header h1 { font-size: 15px; margin: 0; flex: 1; letter-spacing: .02em; }
 .proj-head .name { flex: 1; }
 .proj-head .count { color: var(--muted); font-weight: 400; font-size: 12px; }
 .proj-head.active { background: var(--sel); }
+.sec-head { display: flex; align-items: center; gap: 6px; margin-top: 4px; padding: 3px 8px 2px 24px; border-radius: 7px; cursor: pointer; color: var(--muted); font-size: 11px; letter-spacing: .06em; text-transform: uppercase; user-select: none; }
+.sec-head:hover { background: var(--sel); }
+.sec-head .caret { width: 12px; font-size: 11px; }
+.sec-head .count { letter-spacing: 0; }
 .agent { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 2px 8px; align-items: center; padding: 5px 8px 5px 26px; border-radius: 7px; cursor: pointer; }
 .agent:hover { background: var(--sel); }
 .agent.active { background: var(--sel); box-shadow: inset 2px 0 0 var(--accent); }
@@ -100,7 +116,23 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 
 .session-sep { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 26px 0 14px; }
 .session-sep::before, .session-sep::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
-.msg { margin: 12px 0; }
+.msg { margin: 12px 0; position: relative; }
+/* Agents lancés ou relancés pendant le tour : boutons dans la marge gauche, hors de la colonne de texte. */
+#body { container-type: inline-size; }
+.launches { position: absolute; right: 100%; top: 21px; margin-right: 4px; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+.launch-anchor { position: relative; height: 0; } .launch-anchor .launches { top: 12px; }
+.launch { position: relative; display: flex; align-items: center; gap: 5px; height: 22px; min-width: 22px; justify-content: center; border: 1px solid var(--line); border-radius: 7px; background: var(--panel); color: var(--muted); text-decoration: none; font-size: 12px; line-height: 1; }
+.launch:hover, .launch:focus-visible { border-color: var(--accent); color: var(--accent); outline: none; }
+.launch.spawn, .launch.new { color: var(--accent); }
+.launch svg { width: 13px; height: 13px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.launch .lbl { display: none; white-space: nowrap; }
+/* Marge étroite : icône seule, le titre s'ouvre au survol par-dessus le texte. */
+.launch:hover .lbl, .launch:focus-visible .lbl { display: block; position: absolute; left: 100%; top: -1px; margin-left: 4px; height: 22px; line-height: 20px; padding: 0 8px; border: 1px solid var(--accent); border-radius: 7px; background: var(--panel); color: var(--text); z-index: 5; box-shadow: 0 2px 8px rgba(0,0,0,.15); }
+/* Marge large : le titre tient à gauche de l'icône. */
+@container (min-width: 1040px) {
+  .launch { padding: 0 6px 0 8px; }
+  .launch .lbl, .launch:hover .lbl, .launch:focus-visible .lbl { display: block; position: static; max-width: 140px; height: auto; line-height: 1; margin: 0; padding: 0; border: 0; background: none; box-shadow: none; color: inherit; overflow: hidden; text-overflow: ellipsis; }
+}
 .msg .who { font-size: 12px; color: var(--muted); margin-bottom: 3px; }
 .msg.from-user .bubble { background: var(--user); border: 1px solid var(--user-line); border-radius: var(--radius); padding: 8px 14px; }
 .msg.from-agent .bubble { padding: 2px 2px; }
@@ -121,9 +153,13 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 @media (prefers-color-scheme: dark) { .tok-k { color: #c792ea; } .tok-s { color: #9ece6a; } .tok-n { color: #ff9e64; } }
 
 /* activité en direct, sous le dernier prompt */
-#work { margin: 12px 0; border-left: 2px solid var(--working); padding: 2px 0 2px 14px; }
-#work:empty { display: none; }
-#work.paused { border-left-color: var(--done); } #work.blocked { border-left-color: var(--blocked); }
+.work { margin: 12px 0; border-left: 2px solid var(--working); padding: 2px 0 2px 14px; }
+.work:empty { display: none; }
+.work.paused { border-left-color: var(--done); } .work.blocked { border-left-color: var(--blocked); }
+.work.past { border-left-color: var(--line); }
+/* message envoyé pendant que l'agent travaille, pas encore lu */
+.msg.queued .bubble { border-style: dashed; opacity: .65; }
+.msg.queued .who::after { content: " · en attente, pas encore lu"; }
 .work-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
 .work-text { margin: 6px 0; }
 .work-think { margin: 6px 0; color: var(--muted); font-style: italic; white-space: pre-wrap; font-size: 13px; }
@@ -138,7 +174,7 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 .tool summary code { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .tool pre { background: var(--code); border-radius: 8px; padding: 8px 12px; margin: 4px 0 6px 20px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
 .tool pre.out { color: var(--muted); }
-#work pre.screen { background: #0f1012; color: #d7d7d2; border-radius: 8px; padding: 10px 14px; max-height: 50vh; overflow: auto; white-space: pre-wrap; margin: 4px 0; }
+.work pre.screen { background: #0f1012; color: #d7d7d2; border-radius: 8px; padding: 10px 14px; max-height: 50vh; overflow: auto; white-space: pre-wrap; margin: 4px 0; }
 
 /* réponse */
 #reply { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 28px 14px; }
@@ -179,6 +215,37 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 #stat .wt .on { color: var(--muted); }
 #stat .tag { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; }
 #stat .det { color: var(--working); } #stat .det b { color: var(--working); }
+/* question à choix d'un agent : encart juste au-dessus de la zone de saisie */
+#ask { display: none; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--accent) 7%, var(--panel)); padding: 12px 28px 10px; max-height: 56vh; overflow: auto; }
+#ask.on { display: block; }
+#ask:focus { outline: none; }
+#ask .col { border-left: 3px solid var(--line); padding-left: 14px; }
+#ask:focus-within .col { border-left-color: var(--accent); }
+.qmark { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--accent); color: #fff; font-size: 12px; font-weight: 700; flex: none; }
+.agent .s.asks { color: var(--accent); font-weight: 600; }
+.dot.asks { background: var(--accent); animation: pulse 1.2s infinite; }
+#ask .ask-top { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; flex-wrap: wrap; }
+#askSteps { display: flex; flex-wrap: wrap; gap: 6px; margin-left: 6px; }
+#askSteps:empty { display: none; }
+#askSteps button { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 1px 10px 1px 3px; font-size: 12.5px; color: var(--muted); max-width: 38ch; }
+#askSteps button i { font-style: normal; display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--code); font-size: 11px; flex: none; }
+#askSteps button.on { border-color: var(--accent); color: var(--text); }
+#askSteps button.ok i { background: var(--idle); color: #fff; }
+#askSteps button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ask h3 { margin: 6px 0 8px; font-size: 16.5px; line-height: 1.35; overflow-wrap: anywhere; }
+#ask h3 small { font-weight: 400; color: var(--muted); font-size: 12.5px; margin-left: 6px; white-space: nowrap; }
+#ask .opt { display: grid; grid-template-columns: 22px 1fr; gap: 0 10px; align-items: start; border: 1px solid var(--line); border-radius: 9px; padding: 6px 12px; margin: 5px 0; cursor: pointer; background: var(--panel); }
+#ask .opt:hover { border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); }
+#ask .opt.sel { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+#ask .opt kbd { margin-top: 2px; text-align: center; padding: 0; width: 22px; height: 22px; line-height: 20px; font-size: 12px; font-weight: 600; }
+#ask .opt.sel kbd { background: var(--accent); border-color: var(--accent); color: #fff; }
+#ask .opt .l { font-weight: 600; overflow-wrap: anywhere; }
+#ask .opt .l .d { font-weight: 400; color: var(--muted); font-size: 13.5px; margin-left: 8px; white-space: pre-wrap; }
+#ask .opt input { width: 100%; border: 1px solid var(--line); border-radius: 7px; padding: 3px 10px; background: var(--bg); }
+#ask .opt input:focus { outline: none; border-color: var(--accent); }
+#ask .ask-foot { display: flex; align-items: center; gap: 8px; margin-top: 6px; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
+#ask .ask-foot .grow { flex: 1; min-width: 12ch; }
+#askStatus.err, #askStatus.ok { font-size: 13px; }
 .err { color: var(--blocked); white-space: pre-wrap; }
 .ok { color: var(--idle); }
 
@@ -190,7 +257,7 @@ dialog textarea { min-height: 140px; }
 </head>
 <body>
 <aside>
-  <header><h1>orch view</h1></header>
+  <header><h1>orch view</h1><a href="/" title="Liste des projets">projets</a></header>
   <input id="filter" placeholder="Filtrer (noms, sujets)  /" autocomplete="off">
   <div id="tree"></div>
   <div class="hint"><kbd>j</kbd> <kbd>k</kbd> agent suivant / précédent · <kbd>/</kbd> filtre · <kbd>Ctrl</kbd>+<kbd>Entrée</kbd> envoie · <kbd>Ctrl</kbd>+<kbd>D</kbd> dictée</div>
@@ -213,6 +280,11 @@ dialog textarea { min-height: 140px; }
     </div>
   </div></div>
   <div id="body"><div class="empty">Choisis un agent à gauche.</div></div>
+  <div id="ask" tabindex="-1" role="group" aria-labelledby="askTitle"><div class="col">
+    <div class="ask-top"><span class="qmark">?</span><span id="askFrom"></span><span id="askSteps"></span></div>
+    <div id="askBody"></div>
+    <div class="ask-foot"><span id="askStatus" class="grow"></span><span id="askKeys"></span><button id="askPrev">← Précédente</button><button id="askNext" class="primary"></button></div>
+  </div></div>
   <div id="reply" hidden>
     <div class="col">
       <div id="slash" hidden></div>
@@ -336,8 +408,16 @@ function md(src) {
 // ---------- état ----------
 const $ = s => document.querySelector(s);
 const state = { projects: [], open: JSON.parse(localStorage.getItem("orch.open") || "{}"),
+  secClosed: JSON.parse(localStorage.getItem("orch.secClosed") || "{}"),
   sel: null, view: "conv", agent: null, project: null, mtime: 0, filter: "", work: null };
 // sel : {p, a} pour un agent, {p} pour la vue projet.
+// Une adresse par projet : SCOPE est le projet du chemin (/<projet>), "" à la racine (accueil).
+// Dans une page de projet, seul ce projet est demandé au serveur et affiché.
+const SCOPE = (() => {
+  const seg = location.pathname.split("/")[1] || "";
+  if (seg === "index.html") return "";
+  try { return decodeURIComponent(seg); } catch (_) { return seg; }
+})();
 
 async function api(path, body) {
   const opt = body ? { method: "POST", headers: { "Content-Type": "application/json", "X-Orch-View": "1" }, body: JSON.stringify(body) } : {};
@@ -351,11 +431,31 @@ const liveState = a => a.live ? ({ unknown: "idle", done: "idle" }[a.live] || a.
 const dotClass = s => ({ idle: "idle", working: "working", blocked: "blocked", done: "done" }[s] || "");
 
 // ---------- barre latérale ----------
+// Sections de la liste, dans l'ordre d'affichage. Chaque agent tombe dans une seule :
+// done = marqué terminé (onglet ouvert ou non), sauf s'il retravaille ou attend une réponse ;
+// fermé = onglet fermé et pas terminé ; sinon l'état réel de l'onglet ouvert.
+const SECTIONS = ["idle", "blocked", "working", "done", "fermé"];
+const sectionOf = a => {
+  const live = a.live === "working" || a.live === "blocked" ? a.live : a.live ? "idle" : "";
+  if (a.status === "done" && (!live || live === "idle")) return "done";
+  return live || "fermé";
+};
+const secOpen = k => !state.secClosed[k] || !!state.filter;
+// Agents affichables d'un projet : le coordinateur en tête, hors sections, puis les sections
+// non vides. L'ordre reçu du serveur (les plus récents d'abord) est gardé dans chaque section.
+function grouped(p) {
+  const agents = p.agents.filter(a => match(p, a));
+  const by = {};
+  for (const a of agents) if (a.name !== "coord") (by[sectionOf(a)] ||= []).push(a);
+  return { coord: agents.filter(a => a.name === "coord"), secs: SECTIONS.filter(k => by[k]).map(k => ({ k, agents: by[k] })) };
+}
 function visibleAgents() {
   const list = [];
   for (const p of state.projects) {
     if (!isOpen(p.name) && !state.filter) continue;
-    for (const a of p.agents) if (match(p, a)) list.push({ p: p.name, a: a.name });
+    const g = grouped(p);
+    for (const a of g.coord) list.push({ p: p.name, a: a.name });
+    for (const s of g.secs) if (secOpen(s.k)) for (const a of s.agents) list.push({ p: p.name, a: a.name });
   }
   return list;
 }
@@ -368,9 +468,18 @@ function match(p, a) {
 function renderTree() {
   const t = $("#tree");
   if (!state.projects.length) { t.innerHTML = '<div class="hint">Aucun projet. Lance « orch setup &lt;dossier&gt; ».</div>'; return; }
-  t.innerHTML = state.projects.map(p => {
-    const agents = p.agents.filter(a => match(p, a));
-    if (state.filter && !agents.length) return "";
+  const row = (p, a) => {
+    const s = liveState(a);
+    const on = state.sel && state.sel.p === p.name && state.sel.a === a.name;
+    return `<a class="agent${on ? " active" : ""}" href="${hrefOf(p.name, a.name)}" data-p="${esc(p.name)}" data-a="${esc(a.name)}">
+          <span class="dot ${a.asks ? "asks" : dotClass(s)}" title="${a.asks ? "pose une question, attend ta réponse" : esc(s)}"></span>
+          <span class="n" title="${esc(a.summary || a.title || a.name)}">${esc(a.title || a.name)}</span><span class="s${a.asks ? " asks" : ""}">${a.asks ? "question" : esc(s)}</span><span class="ext" data-ext title="Ouvrir dans un nouvel onglet">↗</span>
+          <span class="meta">${a.title && a.title !== a.name ? esc(a.name) + " · " : ""}${esc((a.updated || "").slice(5))} · ${a.sessions} session${a.sessions > 1 ? "s" : ""}${a.imported ? " · importé" : ""}</span>
+        </a>`;
+  };
+  const html = state.projects.map(p => {
+    const g = grouped(p);
+    if (state.filter && !g.coord.length && !g.secs.length) return "";
     const open = isOpen(p.name) || state.filter;
     const activeP = state.sel && state.sel.p === p.name && !state.sel.a;
     return `<div class="proj">
@@ -378,20 +487,32 @@ function renderTree() {
         <span class="caret" data-toggle="${esc(p.name)}">${open ? "▾" : "▸"}</span>
         <span class="name">${esc(p.name)}</span><span class="count">${p.agents.length}</span>
       </div>
-      ${open ? agents.map(a => {
-        const s = liveState(a);
-        const on = state.sel && state.sel.p === p.name && state.sel.a === a.name;
-        return `<a class="agent${on ? " active" : ""}" href="${hrefOf(p.name, a.name)}" data-p="${esc(p.name)}" data-a="${esc(a.name)}">
-          <span class="dot ${dotClass(s)}" title="${esc(s)}"></span>
-          <span class="n" title="${esc(a.summary || a.title || a.name)}">${esc(a.title || a.name)}</span><span class="s">${esc(s)}</span><span class="ext" data-ext title="Ouvrir dans un nouvel onglet">↗</span>
-          <span class="meta">${a.title && a.title !== a.name ? esc(a.name) + " · " : ""}${esc((a.updated || "").slice(5))} · ${a.sessions} session${a.sessions > 1 ? "s" : ""}${a.imported ? " · importé" : ""}</span>
-        </a>`; }).join("") : ""}
+      ${open ? g.coord.map(a => row(p, a)).join("") + g.secs.map(s => `<div class="sec-head" data-sec="${esc(s.k)}" data-p="${esc(p.name)}" title="Replier ou déplier la section">
+        <span class="caret">${secOpen(s.k) ? "▾" : "▸"}</span><span>${esc(s.k)}</span><span class="count">${s.agents.length}</span>
+      </div>${secOpen(s.k) ? s.agents.map(a => row(p, a)).join("") : ""}`).join("") : ""}
     </div>`;
   }).join("");
+  if (html === t._html) return;   // rien n'a changé : on ne touche pas au DOM (survol, défilement)
+  // Ancre : la première ligne visible garde sa place à l'écran même si des agents changent de section au-dessus.
+  const top = t.getBoundingClientRect().top;
+  const keyOf = el => el.dataset.sec ? `s:${el.dataset.p}:${el.dataset.sec}` : el.dataset.a ? `a:${el.dataset.p}:${el.dataset.a}` : `p:${el.dataset.p}`;
+  let anchor = null;
+  if (t.scrollTop > 0) for (const el of t.querySelectorAll(".proj-head, .sec-head, .agent")) {
+    const y = el.getBoundingClientRect().top - top;
+    if (y >= 0) { anchor = { key: keyOf(el), y }; break; }
+  }
+  const scroll = t.scrollTop;
+  t.innerHTML = html; t._html = html;
+  t.scrollTop = scroll;
+  if (anchor) for (const el of t.querySelectorAll(".proj-head, .sec-head, .agent")) if (keyOf(el) === anchor.key) {
+    t.scrollTop += el.getBoundingClientRect().top - top - anchor.y; break;
+  }
 }
 $("#tree").addEventListener("click", e => {
   const tog = e.target.closest("[data-toggle]");
   if (tog) { const n = tog.dataset.toggle; state.open[n] = !isOpen(n); localStorage.setItem("orch.open", JSON.stringify(state.open)); renderTree(); return; }
+  const sec = e.target.closest(".sec-head");
+  if (sec) { const k = sec.dataset.sec; state.secClosed[k] = !state.secClosed[k]; localStorage.setItem("orch.secClosed", JSON.stringify(state.secClosed)); renderTree(); return; }
   const ag = e.target.closest(".agent");
   if (ag) {
     if (e.target.closest("[data-ext]")) { e.preventDefault(); window.open(ag.href, "_blank"); return; }
@@ -406,7 +527,7 @@ $("#filter").addEventListener("input", e => { state.filter = e.target.value; ren
 $("#filter").addEventListener("keydown", e => { if (e.key === "Escape" || e.key === "Enter") { e.target.blur(); if (e.key === "Enter") { const v = visibleAgents()[0]; if (v) select(v); } } });
 
 async function loadProjects() {
-  try { state.projects = (await api("/api/projects")).projects; } catch (e) { return; }
+  try { state.projects = (await api("/api/projects?p=" + encodeURIComponent(SCOPE))).projects; } catch (e) { return; }
   renderTree();
   if (state.sel && state.sel.a) {
     const p = state.projects.find(p => p.name === state.sel.p);
@@ -415,28 +536,52 @@ async function loadProjects() {
   }
 }
 
-// ---------- routage : #/<projet>/<agent> ----------
-function hrefOf(p, a) { return `#/${encodeURIComponent(p)}${a ? "/" + encodeURIComponent(a) : ""}`; }
-function parseHash() {
-  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
-  if (!parts.length || !state.projects.some(x => x.name === parts[0])) return null;
-  return parts[1] ? { p: parts[0], a: parts[1] } : { p: parts[0] };
+// ---------- routage : /<projet>#/<agent> ----------
+function hrefOf(p, a) { return `/${encodeURIComponent(p)}${a ? "#/" + encodeURIComponent(a) : ""}`; }
+function hashParts() {
+  try { return location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent); } catch (_) { return []; }
 }
-window.addEventListener("hashchange", () => {
+function parseHash() {
+  const parts = hashParts();
+  if (parts.length > 1 && parts[0] === SCOPE) parts.shift();   // ancien format #/<projet>/<agent>
+  return parts[0] ? { p: SCOPE, a: parts[0] } : { p: SCOPE };
+}
+function onNav() {
+  if (!SCOPE || document.body.classList.contains("home")) return;
   const sel = parseHash();
-  if (!sel) return;
   if (state.sel && sel.p === state.sel.p && sel.a === state.sel.a) return;
   select(sel, false, true);
-});
+}
+window.addEventListener("hashchange", onNav);
+window.addEventListener("popstate", onNav);
+
+// ---------- accueil : liste des projets (racine, ou projet inconnu dans l'adresse) ----------
+async function showHome(err) {
+  document.body.classList.add("home");
+  document.title = "orch";
+  let list = [];
+  try { list = (await api("/api/projects?brief=1")).projects; } catch (e) { err = err || e.message; }
+  const html = `<div class="home-list"><h2>Projets</h2>
+    ${err ? `<div class="err">${esc(err)}</div>` : ""}
+    ${list.map(p => `<a class="home-proj" href="${hrefOf(p.name)}"><b>${esc(p.name)}</b><span class="root">${esc(p.root)}</span>
+      <span class="n">${p.ok ? `${p.count} agent${p.count > 1 ? "s" : ""}` : "introuvable sur disque"}</span></a>`).join("")
+      || '<p class="empty">Aucun projet. Lance « orch setup &lt;dossier&gt; ».</p>'}
+  </div>`;
+  if (html !== showHome.html) { $("#body").innerHTML = html; showHome.html = html; }
+  return list;
+}
 
 // ---------- panneau principal ----------
 function select(sel, keepView, fromHash) {
+  if (sel.p !== SCOPE) { location.href = hrefOf(sel.p, sel.a); return; }   // autre projet : autre page
+  if (dict.on || dict.busy) dictSettle();   // l'écoute ne suit pas d'un agent à l'autre ; le texte dicté reste dans le champ
   state.sel = sel; state.mtime = 0; state.agent = null; state.work = null; state.foldOpen = false;
   state.stat = null; renderStat(); refreshStat();
   if (!keepView) state.view = sel.a ? "conv" : "topics";
-  if (!fromHash && location.hash !== hrefOf(sel.p, sel.a)) location.hash = hrefOf(sel.p, sel.a);
+  if (!fromHash && location.pathname + location.hash !== hrefOf(sel.p, sel.a)) history.pushState(null, "", hrefOf(sel.p, sel.a));
   document.title = `${sel.a ? sel.a + " · " : ""}${sel.p} · orch`;
   $("#unblock").classList.remove("on");
+  $("#ask").classList.remove("on"); ask.cur = null; ask.blockedAt = 0;
   $("#live").classList.remove("open");
   $("#status").textContent = "";
   renderTree();
@@ -462,7 +607,7 @@ $("#head").addEventListener("click", e => {
   if (act === "up") action("/api/up", "Coordinateur ouvert");
   if (act === "live") toggleLive();
   if (act === "spawn") openSpawn();
-  if (act === "newtab") window.open(location.href.split("#")[0] + hrefOf(state.sel.p, state.sel.a), "_blank");
+  if (act === "newtab") window.open(hrefOf(state.sel.p, state.sel.a), "_blank");
 });
 
 async function loadProject() {
@@ -490,9 +635,11 @@ async function loadAgent(first) {
   try { d = await api(`/api/agent?p=${encodeURIComponent(p)}&a=${encodeURIComponent(a)}${since}`); }
   catch (e) { if (first) $("#body").innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
   if (!state.sel || state.sel.a !== a || state.sel.p !== p) return;
-  if (d.unchanged) { if (state.agent) { state.agent.live = d.live; state.agent.status = d.status; renderBadges(state.agent); renderWork(); } return; }
+  if (d.unchanged) { if (state.agent) { state.agent.live = d.live; state.agent.status = d.status; state.agent.question = d.question; renderBadges(state.agent); renderWork(); } return; }
   state.mtime = d.mtime; state.agent = d;
   renderAgent(first);
+  // Retour d'un détour par un agent lancé d'ici (bouton de marge) : on retrouve l'endroit quitté.
+  if (first && state.back && state.back.key === hrefOf(p, a)) { $("#body").scrollTop = state.back.top; state.back = null; }
 }
 function renderBadges(a) {
   const el = $("#badges"); if (!el) return;
@@ -504,7 +651,14 @@ function renderBadges(a) {
   const lv = $("[data-act=live]"); if (lv) lv.hidden = closed;
   const ub = $("#unblock"), wasOn = ub.classList.contains("on");
   // Après une commande slash, le même encadré montre le terminal : sa sortie n'est pas dans la conversation.
-  const blocked = a.live === "blocked", term = !blocked && !!a.live && !!state.term && state.term.key === selKey();
+  // Question à choix connue (transcript) : pop-up et bandeau ; l'écran du terminal reste le repli.
+  const asking = syncAsk();
+  // Agent claude bloqué sans question connue : on laisse un rafraîchissement au serveur pour la trouver,
+  // sinon l'écran du terminal s'afficherait un instant avant l'encart.
+  const stuck = !asking && (a.live === "blocked" || !!(state.agent && state.agent.question && a.live));
+  if (!stuck) ask.blockedAt = 0; else if (!ask.blockedAt) ask.blockedAt = Date.now();
+  const isClaude = !!state.agent && (state.agent.meta || {}).backend === "claude";
+  const blocked = stuck && (!isClaude || ub.classList.contains("on") && !ub.classList.contains("term") || Date.now() - ask.blockedAt > 2500), term = !blocked && !asking && !!a.live && !!state.term && state.term.key === selKey();
   ub.classList.toggle("on", blocked || term);
   ub.classList.toggle("term", term);
   $("#ubClose").hidden = !term;
@@ -524,8 +678,12 @@ async function refreshUnblock() {
     const d = await api(`/api/live?p=${encodeURIComponent(state.sel.p)}&a=${encodeURIComponent(state.sel.a)}`);
     const el = $("#ubScreen");
     // Les 30 dernières lignes non vides suffisent pour voir la question et les choix.
-    el.textContent = d.ok ? tidy(d.screen).replace(/\n{3,}/g, "\n\n").split("\n").slice(-30).join("\n") : "(onglet fermé)";
-    el.scrollTop = el.scrollHeight;
+    const txt = d.ok ? tidy(d.screen).replace(/\n{3,}/g, "\n\n").split("\n").slice(-30).join("\n") : "(onglet fermé)";
+    if (el.textContent === txt) return;
+    // Ne suit le bas que si on y était : sinon on garde l'endroit où l'humain a remonté.
+    const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 40, top = el.scrollTop;
+    el.textContent = txt;
+    el.scrollTop = stick ? el.scrollHeight : top;
   } catch (e) { $("#ubStatus").textContent = e.message; }
 }
 async function sendKeys(keys, text) {
@@ -556,24 +714,37 @@ function renderAgent(scrollBottom) {
     [["conv", "Conversation"], ["summary", "Résumé"]], fold);
   renderBadges(d);
   const body = $("#body");
-  const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60, top = body.scrollTop;
   if (state.view === "summary") {
     body.innerHTML = `<div class="col md">${md(d.summary)}</div>`;
     return;
   }
   const html = [];
+  // Agents lancés ou relancés pendant un tour : liens de marge vers leur conversation (voir add_launches côté serveur).
+  const KIND = { spawn: "lancé ici", new: "nouvelle session lancée ici", reopen: "rouvert ici", send: "message envoyé ici" };
+  const launches = links => links && links.length ? `<div class="launches">${links.map(l =>
+    `<a class="launch ${esc(l.kind)}" href="${esc(hrefOf(state.sel.p, l.a))}" title="${esc(`Voir la conversation de ${l.title ? `${l.title} (${l.a})` : l.a} · ${KIND[l.kind] || ""}`)}"><span class="lbl">${esc(l.title || l.a)}</span><svg viewBox="0 0 16 16"><path d="M3.5 2.5v5a2 2 0 0 0 2 2h7M9.5 6.5l3 3-3 3"/></svg></a>`).join("")}</div>` : "";
+  // Emplacements du bloc d'activité : avant et après chaque message sans réponse (voir renderWork).
+  const lastS = d.sessions[d.sessions.length - 1], t0 = lastS ? lastS.entries.length - tailUsers().length : 0;
   for (const s of d.sessions) {
     html.push(`<div class="session-sep">${s.imported ? "historique importé" : "session"} · ${esc(s.started || s.file)}</div>`);
     if (s.intro) html.push(`<div class="msg from-agent"><div class="bubble md">${md(s.intro)}</div></div>`);
-    for (const e of s.entries) {
-      html.push(`<div class="msg from-${e.role}"><div class="who">${e.role === "user" ? "Toi" : esc(d.name)}${e.date ? " · " + esc(e.date) : ""}</div><div class="bubble md">${md(e.text)}</div></div>`);
-    }
+    s.entries.forEach((e, i) => {
+      const tail = s === lastS && i >= t0;
+      if (tail && i === t0) html.push('<div class="work" data-slot="-1"></div>');
+      html.push(`<div class="msg from-${e.role}"${tail ? ` data-tail="${i - t0}"` : ""}><div class="who">${e.role === "user" ? "Toi" : esc(d.name)}${e.date ? " · " + esc(e.date) : ""}</div><div class="bubble md">${md(e.text)}</div>${launches(e.links)}</div>`);
+      // Tour en cours : les agents déjà lancés, là où viendra la réponse.
+      if (tail && i === t0 && s.pending && s.pending.length) html.push(`<div class="launch-anchor">${launches(s.pending)}</div>`);
+      if (tail) html.push(`<div class="work" data-slot="${i - t0}"></div>`);
+    });
   }
   if (!d.sessions.length) html.push(`<div class="empty">Pas encore d'échange journalisé.${d.prompt ? "" : ""}</div>`);
-  html.push('<div id="work"></div>');
+  if (!tailUsers().length) html.push('<div class="work" data-slot="-1"></div>');
   body.innerHTML = `<div class="col">${html.join("")}</div>`;
   renderWork();
-  if (scrollBottom || atBottom) body.scrollTop = body.scrollHeight;
+  // Le contenu vient d'être remplacé (et le bloc d'activité re-rempli) : on ne suit le bas que si l'humain
+  // y était, sinon on le remet exactement où il lisait.
+  body.scrollTop = scrollBottom || atBottom ? body.scrollHeight : top;
   refreshWork();
 }
 
@@ -603,30 +774,67 @@ function elapsed(iso) {
   if (!(t >= 0)) return "";
   return t < 60 ? `${t} s` : `${Math.floor(t / 60)} min ${String(t % 60).padStart(2, "0")} s`;
 }
-function renderWork() {
-  const el = $("#work"); if (!el) return;
-  const st = workState(), w = state.work;
-  if (!st) { el.innerHTML = ""; el.className = ""; state.work = null; return; }
-  if (workDone(w)) { el.innerHTML = ""; el.className = ""; return; }
-  const body = $("#body"), atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
-  const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
-  const label = { working: "travaille…", blocked: "attend une réponse (encadré rouge en haut)", paused: "à l'arrêt, sans réponse journalisée" }[st];
-  const html = [`<div class="work-head"><span class="dot ${st === "paused" ? "" : st}"></span><span>${esc(state.agent.name)} ${label}</span>${w && w.started && st === "working" ? `<span>· ${elapsed(w.started)}</span>` : ""}${w && w.skipped ? "<span>· début du tour masqué</span>" : ""}</div>`];
-  if (w && w.source === "screen") {
-    // Pas de transcript lisible pour ce backend : fin de l'écran de l'onglet.
-    if (w.screen.trim()) html.push(`<pre class="screen mono">${esc(tidy(w.screen).replace(/\n{3,}/g, "\n\n").split("\n").slice(-40).join("\n"))}</pre>`);
-  } else if (w) {
-    for (const it of w.items) {
-      if (it.k === "text") html.push(`<div class="work-text md">${md(it.text)}</div>`);
-      else if (it.k === "think") html.push(`<div class="work-think">${esc(it.text)}</div>`);
-      else html.push(`<details class="tool ${it.state}" data-id="${esc(it.id)}"${open.has(it.id) ? " open" : ""}>
+// Messages du dernier échange restés sans réponse journalisée : celui en cours, puis ceux envoyés depuis.
+function tailUsers() {
+  const d = state.agent, s = d && d.sessions[d.sessions.length - 1];
+  if (!s) return [];
+  let i = s.entries.length;
+  while (i > 0 && s.entries[i - 1].role === "user") i--;
+  return s.entries.slice(i);
+}
+const normMsg = t => t.split("\n").filter(l => !/^<\/?pasted_content id="[\w-]+">$/.test(l)).join(" ").replace(/\s+/g, " ").trim().slice(0, 500);
+function workBlock(items, open, head) {
+  const html = [head];
+  for (const it of items) {
+    if (it.k === "text") html.push(`<div class="work-text md">${md(it.text)}</div>`);
+    else if (it.k === "think") html.push(`<div class="work-think">${esc(it.text)}</div>`);
+    else if (it.k === "tool") html.push(`<details class="tool ${it.state}" data-id="${esc(it.id)}"${open.has(it.id) ? " open" : ""}>
         <summary><span class="st">${{ run: "●", ok: "✓", err: "✗" }[it.state]}</span><span class="tn">${esc(it.name)}</span><code>${esc(it.brief)}</code></summary>
         ${it.input ? `<pre class="mono">${esc(it.input)}</pre>` : ""}${it.result ? `<pre class="mono out">${esc(it.result)}</pre>` : ""}</details>`);
-    }
   }
-  el.className = st;
-  el.innerHTML = html.join("");
-  const sc = el.querySelector("pre.screen"); if (sc) sc.scrollTop = sc.scrollHeight;
+  return html.join("");
+}
+// L'activité se range sous le dernier message que l'agent a lu. Un message envoyé pendant qu'il travaille
+// reste « en attente » en dessous ; s'il est lu en plein tour, ce qui précède reste au-dessus de lui
+// et la suite passe en dessous.
+function renderWork() {
+  const slots = [...document.querySelectorAll("#body .work")]; if (!slots.length) return;
+  const msgs = [...document.querySelectorAll("#body .msg[data-tail]")];
+  const st = workState(), w = state.work;
+  const fill = (el, cls, html) => { el.className = cls; if (el._html !== html) { const old = el.querySelector("pre.screen"), stick = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 40, at = old ? old.scrollTop : 0; el.innerHTML = el._html = html; const sc = el.querySelector("pre.screen"); if (sc) sc.scrollTop = stick ? sc.scrollHeight : at; } };
+  const body = $("#body"), atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  if (!st || workDone(w)) {
+    if (!st) state.work = null;
+    slots.forEach(el => fill(el, "work", "")); msgs.forEach(m => m.classList.remove("queued"));
+    return;
+  }
+  // Messages encore en file chez l'agent : les derniers de la conversation, dans l'ordre d'envoi.
+  const tail = tailUsers(), queue = (w && w.queued || []).map(normMsg);
+  let taken = tail.length;
+  while (taken > 0 && queue.length) {
+    const k = queue.lastIndexOf(normMsg(tail[taken - 1].text));
+    if (k < 0) break;
+    queue.splice(k, 1); taken--;
+  }
+  msgs.forEach(m => m.classList.toggle("queued", +m.dataset.tail >= taken));
+  // Activité découpée aux messages lus en plein tour : un morceau par message lu.
+  const segs = [[]];
+  for (const it of (w && w.items) || []) { if (it.k === "prompt") segs.push([]); else segs[segs.length - 1].push(it); }
+  const n = taken ? Math.min(segs.length - 1, taken - 1) : 0;
+  const parts = [segs.slice(0, segs.length - n).flat(), ...segs.slice(segs.length - n)];
+  const open = new Set([...document.querySelectorAll("#body .work details[open]")].map(x => x.dataset.id));
+  const label = { working: "travaille…", blocked: "attend une réponse (encadré rouge en haut)", paused: "à l'arrêt, sans réponse journalisée" }[st];
+  const head = `<div class="work-head"><span class="dot ${st === "paused" ? "" : st}"></span><span>${esc(state.agent.name)} ${label}</span>${w && w.started && st === "working" ? `<span>· ${elapsed(w.started)}</span>` : ""}${w && w.skipped ? "<span>· début du tour masqué</span>" : ""}</div>`;
+  const pastHead = `<div class="work-head"><span class="dot"></span><span>${esc(state.agent.name)} · avant de lire le message suivant</span></div>`;
+  for (const el of slots) {
+    const k = +el.dataset.slot - (taken - 1 - n);  // rang du morceau pour cet emplacement
+    if (k < 0 || k > n) fill(el, "work", "");
+    else if (k < n) fill(el, "work past", parts[k].length ? workBlock(parts[k], open, pastHead) : "");
+    else if (w && w.source === "screen")
+      // Pas de transcript lisible pour ce backend : fin de l'écran de l'onglet.
+      fill(el, "work " + st, head + (w.screen.trim() ? `<pre class="screen mono">${esc(tidy(w.screen).replace(/\n{3,}/g, "\n\n").split("\n").slice(-40).join("\n"))}</pre>` : ""));
+    else fill(el, "work " + st, workBlock(parts[k], open, head));
+  }
   if (atBottom) body.scrollTop = body.scrollHeight;
 }
 let workBusy = false;
@@ -705,9 +913,11 @@ async function refreshLive() {
   if (!el.classList.contains("open") || !state.sel || !state.sel.a) return;
   try {
     const d = await api(`/api/live?p=${encodeURIComponent(state.sel.p)}&a=${encodeURIComponent(state.sel.a)}`);
-    const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-    el.textContent = d.ok ? tidy(d.screen) : "(onglet fermé)";
-    if (stick) el.scrollTop = el.scrollHeight;
+    const txt = d.ok ? tidy(d.screen) : "(onglet fermé)";
+    if (el.textContent === txt) return;
+    const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 40, top = el.scrollTop;
+    el.textContent = txt;
+    el.scrollTop = stick ? el.scrollHeight : top;
   } catch (e) { el.textContent = e.message; }
 }
 
@@ -739,6 +949,10 @@ $("#reply").addEventListener("click", e => { if (e.target.dataset.act2 === "focu
 
 async function send() {
   const t = $("#text"), btn = $("#send"), st = $("#status");
+  if (dict.on || dict.busy) {     // dictée ouverte : on l'arrête et on prend ses derniers mots avant d'envoyer
+    if (send.settling) return;
+    send.settling = true; try { await dictSettle(); } finally { send.settling = false; }
+  }
   let text = t.value.trim();
   if (!text || !state.sel || !state.sel.a) return;
   // Commande connue de l'agent : envoyée telle quelle, Claude Code l'exécute. « /mot » inconnu : Claude Code
@@ -746,7 +960,15 @@ async function send() {
   const sl = slashOf(text), key = selKey();
   let okMsg = "Envoyé";
   if (sl && sl.cmd) okMsg = `Commande /${sl.cmd.name} envoyée`;
-  else if (sl && sl.unknown) { text = " " + text; okMsg = `Envoyé comme texte : /${sl.token} n'est pas une commande de cet agent`; }
+  else if (sl && sl.unknown) {
+    // En file d'attente (agent au travail), Claude Code retire l'espace et rejette le message : on ne l'envoie pas.
+    if (state.agent && state.agent.live === "working") {
+      st.className = "grow err";
+      st.textContent = `/${sl.token} n'est pas une commande de cet agent, et il travaille : en file d'attente, Claude Code rejetterait ce message. Renvoie-le quand l'agent est au repos, ou ne le commence pas par « / ».`;
+      return;
+    }
+    text = " " + text; okMsg = `Envoyé comme texte : /${sl.token} n'est pas une commande de cet agent`;
+  }
   $("#slash").hidden = true;
   btn.disabled = true; st.className = "grow"; st.textContent = "Envoi…";
   try {
@@ -882,12 +1104,18 @@ $("#body").addEventListener("click", async e => {
     window.open(a.href, "_blank", "noopener,noreferrer");
   }
 });
+// Bouton de marge vers un agent lancé d'ici : le lien change le hash (donc l'historique du navigateur
+// ramène ici) ; on retient où l'humain lisait pour l'y remettre au retour.
+$("#body").addEventListener("click", e => {
+  if (e.target.closest("a.launch") && state.sel) state.back = { key: hrefOf(state.sel.p, state.sel.a), top: $("#body").scrollTop };
+});
 
 // ---------- nouvel agent ----------
 function openSpawn() { $("#spawnStatus").textContent = ""; $("#spawn").showModal(); $("#spawnName").focus(); }
 $("#spawnForm").addEventListener("submit", async e => {
   if (e.submitter && e.submitter.value === "cancel") return;
   e.preventDefault();
+  if (dict.on || dict.busy) await dictSettle();   // dictée ouverte dans la demande : texte final d'abord
   const name = $("#spawnName").value.trim(), text = $("#spawnText").value.trim(), st = $("#spawnStatus");
   const title = $("#spawnTitle").value.trim(), summary = $("#spawnSummary").value.trim();
   if (title.split(/\s+/).length > 4) { st.className = "err"; st.textContent = "Titre : 4 mots maximum."; return; }
@@ -956,6 +1184,12 @@ async function dictStop(cancel = false) {
   } catch (err) { dictShow(""); dictStatus("err", "Dictée : " + err.message); }
   dictEnd(); dict.busy = false;
 }
+// Avant un envoi ou un changement d'agent : ferme l'écoute, attend le texte final (inséré dans le champ)
+// et le retrait de ce texte du prompt du terminal. Sans dictée en cours, ne fait rien.
+async function dictSettle() {
+  while (dict.busy) await new Promise(r => setTimeout(r, 40));
+  if (dict.on) await dictStop();
+}
 const isDictKey = e => e.code === "KeyD" || (e.key || "").toLowerCase() === "d";
 document.addEventListener("keydown", e => {
   // Capté partout dans la page, champ de saisie ou non, et toujours neutralisé : Ctrl+D est
@@ -977,6 +1211,153 @@ document.addEventListener("keyup", e => {
   if (dict.busy && !dict.on) dict.release = true; else dictStop();
 }, true);
 window.addEventListener("blur", () => { dict.down = false; if (dict.on) dictStop(); });
+$("#spawn").addEventListener("close", () => { if (dict.on || dict.busy) dictSettle(); });   // fenêtre fermée : l'écoute aussi
+
+// ---------- question à choix (AskUserQuestion) ----------
+// La question vient du serveur (state.agent.question : hook PreToolUse d'orch, sinon transcript). Elle s'affiche
+// dans un encart juste au-dessus de la zone de saisie, à la place de l'écran du terminal. La réponse part par
+// /api/answer, qui remplit l'écran du terminal en le vérifiant ; s'il refuse, repli proposé sur cet écran.
+// Clavier : les chiffres répondent dès que le curseur n'est pas dans un champ de saisie. À l'apparition de
+// l'encart, le focus y passe si la zone de message est vide ; si un message est en cours, il n'y touche pas
+// (Échap depuis la zone de message ou un clic dans l'encart l'y amène).
+// Choix unique : le chiffre choisit ; question seule, il envoie aussitôt, sinon il passe à la suivante.
+// Choix multiple : les chiffres cochent, Entrée valide. Dernier chiffre : « Autre », le champ de saisie libre.
+const ask = { cur: null, fallback: {}, sending: false, blockedAt: 0 };
+const inField = () => /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+// Appelé à chaque rafraîchissement. Renvoie true si la question se traite par l'encart.
+function syncAsk() {
+  const key = selKey(), q = state.agent && state.agent.live ? state.agent.question : null, box = $("#ask");
+  const on = !!q && q.simple && ask.fallback[key] !== q.id;
+  if (!on) {
+    if (ask.sending) return true;
+    if (ask.cur && !q && box.classList.contains("on")) flash("ok", "La question a reçu sa réponse ailleurs.");
+    if (box.classList.contains("on")) { keepBottom(() => box.classList.remove("on")); if (box.contains(document.activeElement)) $("#text").focus(); }
+    ask.cur = null;
+    return false;
+  }
+  if (ask.cur && ask.cur.id === q.id && ask.cur.key === key) return true;
+  ask.cur = { key, p: state.sel.p, a: state.sel.a, id: q.id, qs: q.questions, i: 0,
+    ans: q.questions.map(() => ({ picks: [], other: "", otherOn: false })) };
+  askStatus("", "");
+  keepBottom(() => { renderAsk(); box.classList.add("on"); });
+  // Le focus va à l'encart pour que « 1 » réponde tout de suite, sauf si l'humain est en train d'écrire.
+  const el = document.activeElement, busy = /^(INPUT|TEXTAREA)$/.test(el.tagName) && !(el.id === "text" && !el.value.trim());
+  if (!busy && !$("#spawn").open && !dict.on && !dict.busy) box.focus();
+  return true;
+}
+// L'encart change la hauteur de la conversation : elle reste en bas si l'humain y était.
+function keepBottom(fn) {
+  const body = $("#body"), atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  fn();
+  if (atBottom) body.scrollTop = body.scrollHeight;
+}
+function flash(cls, msg) { const st = $("#status"); st.className = "grow " + cls; st.textContent = msg; }
+const askDone = k => { const a = ask.cur.ans[k]; return a.picks.length > 0 || (a.otherOn && !!a.other.trim()); };
+const askText = k => { const q = ask.cur.qs[k], a = ask.cur.ans[k]; return [...[...a.picks].sort().map(x => q.options[x].label), ...(a.otherOn && a.other.trim() ? [a.other.trim()] : [])].join(", "); };
+// Question seule à choix unique : le choix part tout de suite. Sinon Entrée envoie l'ensemble.
+const askDirect = () => ask.cur.qs.length === 1 && !ask.cur.qs[0].multi;
+function renderAsk() {
+  const c = ask.cur; if (!c) return;
+  const q = c.qs[c.i], a = c.ans[c.i], n = q.options.length, last = c.i === c.qs.length - 1;
+  $("#askFrom").textContent = `${c.a} pose ${c.qs.length > 1 ? c.qs.length + " questions" : "une question"}`;
+  $("#askSteps").innerHTML = c.qs.length < 2 ? "" : c.qs.map((x, k) =>
+    `<button data-step="${k}" class="${k === c.i ? "on" : ""}${askDone(k) ? " ok" : ""}" title="${esc(x.question)}"><i>${askDone(k) ? "✓" : k + 1}</i><span>${esc(x.header || "Question " + (k + 1))}${askDone(k) ? " : " + esc(askText(k)) : ""}</span></button>`).join("");
+  $("#askBody").innerHTML = `<h3 id="askTitle">${esc(q.question)}<small>${q.multi ? "plusieurs réponses possibles" : ""}</small></h3>`
+    + q.options.map((o, k) => { const on = a.picks.includes(k);
+      return `<div class="opt${on ? " sel" : ""}" data-k="${k}" role="${q.multi ? "checkbox" : "radio"}" aria-checked="${on}"><kbd>${k + 1}</kbd><span class="l">${esc(o.label)}${o.description ? `<span class="d">${esc(o.description)}</span>` : ""}</span></div>`; }).join("")
+    + `<div class="opt${a.otherOn ? " sel" : ""}" data-k="${n}"><kbd>${n + 1}</kbd><input id="askOther" maxlength="300" autocomplete="off" placeholder="Autre réponse : écris-la ici, puis Entrée" value="${esc(a.other)}"></div>`;
+  $("#askKeys").textContent = q.multi ? `1…${n + 1} cocher · Entrée valider` : askDirect() ? `1…${n} répondre · ${n + 1} autre réponse` : `1…${n + 1} choisir · Entrée ${last ? "envoyer" : "suivante"}`;
+  $("#askPrev").hidden = c.i === 0;
+  $("#askNext").hidden = askDirect() && !a.otherOn;
+  $("#askNext").textContent = last ? (c.qs.length > 1 ? "Envoyer les réponses" : "Envoyer") : "Suivante →";
+  $("#askNext").disabled = ask.sending; $("#askPrev").disabled = ask.sending;
+}
+function askStatus(cls, msg, fallback) {
+  const st = $("#askStatus"); st.className = "grow " + cls; st.textContent = msg;
+  if (fallback) st.insertAdjacentHTML("beforeend", ' <button class="link" data-fb="1">répondre sur l\'écran du terminal</button>');
+}
+// Choisit (ou coche / décoche) la ligne k de la question affichée ; k = nombre d'options pour « Autre ».
+function askPick(k) {
+  const c = ask.cur; if (!c || ask.sending) return;
+  const q = c.qs[c.i], a = c.ans[c.i], n = q.options.length;
+  if (k < 0 || k > n) return;
+  askStatus("", "");
+  if (k === n) {
+    // « Autre » : le chiffre amène au champ ; en choix multiple, un second appui la décoche.
+    if (q.multi && a.otherOn && document.activeElement.id !== "askOther") a.otherOn = false;
+    else { a.otherOn = true; if (!q.multi) a.picks = []; renderAsk(); const inp = $("#askOther"); inp.focus(); inp.select(); return; }
+  } else if (q.multi) a.picks = a.picks.includes(k) ? a.picks.filter(x => x !== k) : [...a.picks, k];
+  else { a.picks = [k]; a.otherOn = false; }
+  renderAsk(); $("#ask").focus();
+  if (!q.multi && k < n) { if (askDirect()) askSubmit(); else if (c.i < c.qs.length - 1) askGo(1); }
+}
+function askGo(d) {
+  const c = ask.cur; if (!c || ask.sending) return;
+  const i = Math.max(0, Math.min(c.qs.length - 1, c.i + d));
+  if (i === c.i) return;
+  c.i = i; askStatus("", ""); renderAsk(); $("#ask").focus();
+}
+// Entrée : valide la question affichée, puis passe à la suivante ou envoie tout.
+function askEnter() {
+  const c = ask.cur; if (!c || ask.sending) return;
+  if (!askDone(c.i)) { askStatus("err", "Choisis d'abord une réponse."); return; }
+  if (c.i < c.qs.length - 1) askGo(1); else askSubmit();
+}
+async function askSubmit() {
+  const c = ask.cur; if (!c || ask.sending) return;
+  const miss = c.qs.findIndex((_, k) => !askDone(k));
+  if (miss >= 0) { c.i = miss; renderAsk(); $("#ask").focus(); askStatus("err", "Il manque une réponse à cette question."); return; }
+  const answers = c.qs.map((q, k) => { const a = c.ans[k]; return { picks: a.picks, other: a.otherOn ? a.other.trim() : "" }; });
+  ask.sending = true; renderAsk(); askStatus("", "Envoi à l'agent…");
+  let r;
+  try { r = await api("/api/answer", { p: c.p, a: c.a, id: c.id, answers }); }
+  catch (e) { r = { ok: false, message: e.message }; }
+  ask.sending = false;
+  if (r.ok || r.gone) {
+    if (ask.cur === c) { ask.cur = null; keepBottom(() => $("#ask").classList.remove("on")); if (selKey() === c.key) $("#text").focus(); }
+    flash("ok", r.gone ? r.message : r.confirmed ? "Réponse reçue par l'agent : " + Object.values(r.answers).join(" · ") : r.message);
+  } else if (ask.cur === c) { renderAsk(); askStatus("err", r.message, true); }
+  else flash("err", r.message);
+  loadAgent(false); loadProjects();
+}
+function askFallback() {
+  const c = ask.cur; if (!c) return;
+  ask.fallback[c.key] = c.id; ask.blockedAt = 1;
+  if (state.agent) renderBadges(state.agent);
+}
+$("#askPrev").addEventListener("click", () => askGo(-1));
+$("#askNext").addEventListener("click", askEnter);
+$("#askSteps").addEventListener("click", e => { const b = e.target.closest("[data-step]"); if (b && ask.cur) askGo(+b.dataset.step - ask.cur.i); });
+$("#askStatus").addEventListener("click", e => { if (e.target.dataset.fb) askFallback(); });
+$("#askBody").addEventListener("click", e => {
+  const o = e.target.closest(".opt"); if (!o) return;
+  if (e.target.id === "askOther") { const c = ask.cur, a = c && c.ans[c.i]; if (a && !a.otherOn && a.other.trim()) { a.otherOn = true; if (!c.qs[c.i].multi) a.picks = []; } return; }
+  askPick(+o.dataset.k);
+});
+$("#askBody").addEventListener("input", e => {
+  const c = ask.cur; if (!c || e.target.id !== "askOther") return;
+  const q = c.qs[c.i], a = c.ans[c.i], was = a.otherOn; a.other = e.target.value;
+  // Écrire dans le champ le choisit (et l'effacer le retire) ; en choix unique, cela remplace l'option cochée.
+  a.otherOn = !!a.other.trim(); if (a.otherOn && !q.multi) a.picks = [];
+  if (was !== a.otherOn) { const pos = e.target.selectionStart; renderAsk(); const inp = $("#askOther"); inp.focus(); inp.setSelectionRange(pos, pos); }
+});
+// Dans le champ « Autre » : tout s'écrit normalement, Entrée valide, Échap rend la main aux chiffres.
+$("#ask").addEventListener("keydown", e => {
+  if (e.target.id !== "askOther" || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); askEnter(); }
+  else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); $("#ask").focus(); }
+});
+// Hors de tout champ de saisie : les chiffres répondent, où que soit le focus dans la page.
+document.addEventListener("keydown", e => {
+  const c = ask.cur;
+  if (!c || !$("#ask").classList.contains("on") || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+  if (e.key === "Escape" && e.target.id === "text" && $("#slash").hidden) { e.preventDefault(); $("#ask").focus(); return; }
+  if (inField() || $("#spawn").open || document.activeElement.tagName === "BUTTON" && (e.key === "Enter" || e.key === " ")) return;
+  const n = c.qs[c.i].options.length;
+  if (/^[1-9]$/.test(e.key) && +e.key <= n + 1) { e.preventDefault(); askPick(+e.key - 1); }
+  else if (e.key === "Enter") { e.preventDefault(); askEnter(); }
+  else if (e.key === "ArrowRight" || e.key === "ArrowLeft") { e.preventDefault(); askGo(e.key === "ArrowRight" ? 1 : -1); }
+});
 
 // ---------- clavier ----------
 document.addEventListener("keydown", e => {
@@ -995,9 +1376,22 @@ document.addEventListener("keydown", e => {
 
 // ---------- démarrage + rafraîchissement ----------
 (async () => {
+  if (!SCOPE) {
+    // Racine. Ancien lien /#/<projet>/<agent> : vers la page du projet. Un seul projet : sa page. Sinon l'accueil.
+    const old = hashParts();
+    if (old.length) return location.replace(hrefOf(old[0], old[1]));
+    const list = await showHome();
+    if (list.length === 1 && list[0].ok) return location.replace(hrefOf(list[0].name));
+    setInterval(() => { if (!document.hidden) showHome(); }, 5000);
+    return;
+  }
+  const old = hashParts();
+  if (old.length > 1 && old[0] !== SCOPE) return location.replace(hrefOf(old[0], old[1]));
+  document.title = `${SCOPE} · orch`;
+  try { await api("/api/projects?p=" + encodeURIComponent(SCOPE)); }
+  catch (e) { showHome(e.message.replace(/^./, c => c.toUpperCase()) + ". Projets enregistrés :"); return; }
   await loadProjects();
-  const sel = parseHash();
-  if (sel) select(sel, false, true);
+  select(parseHash(), false, true);
   setInterval(() => {
     if (document.hidden) return;
     loadProjects();

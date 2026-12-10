@@ -35,6 +35,24 @@ if [ -z "$FILE" ]; then
 fi
 meta_set '.session_id=$s | .updated=$t' --arg s "$SID" --arg t "$NOW"
 
+# Question à choix (AskUserQuestion, Claude Code) : gardée telle quelle pour la pop-up d'orch view.
+# question.json existe tant qu'elle attend ; question-answer.json dit ce que l'agent a reçu.
+QFILE="$DIR/question.json"
+case "$EVENT" in
+  PreToolUse)
+    if [ "$(field .tool_name)" = AskUserQuestion ]; then
+      jq -c '{id: .tool_use_id, input: .tool_input}' <<<"$INPUT" >"$QFILE.tmp" 2>/dev/null && mv "$QFILE.tmp" "$QFILE"
+    fi
+    exit 0 ;;
+  PostToolUse)
+    if [ "$(field .tool_name)" = AskUserQuestion ]; then
+      jq -c '{id: .tool_use_id, response: .tool_response}' <<<"$INPUT" >"$DIR/question-answer.json" 2>/dev/null
+      rm -f "$QFILE"
+    fi
+    exit 0 ;;
+  *) rm -f "$QFILE" ;;   # nouveau prompt ou fin de tour : plus de question en attente
+esac
+
 case "$EVENT" in
   UserPromptSubmit|BeforeAgent)
     printf '\n### Prompt (%s)\n\n%s\n' "$NOW" "$(field .prompt)" >>"$FILE"
@@ -53,7 +71,37 @@ case "$EVENT" in
         | .[($i+1):] | map(select(.type=="assistant") | .message.content[]? | select(.type=="text") | .text)
         | join("\n\n")' "$TP" 2>/dev/null)"
     fi
-    printf '\n### Réponse (%s)\n\n%s\n' "$NOW" "${TEXT:-(réponse non récupérée)}" >>"$FILE"
+    # Un prompt envoyé pendant le tour est journalisé à l'envoi. S'il est encore dans la file de
+    # Claude Code (pas lu pendant ce tour, il ouvrira le suivant), la réponse se range avant lui.
+    LN=""
+    TP="$(field .transcript_path)"
+    if [ -f "$TP" ]; then
+      QUEUED="$(grep -a '"type":"queue-operation"' "$TP" 2>/dev/null | jq -s '
+        reduce .[] as $o ([];
+          if $o.operation == "enqueue" then . + [$o.content // ""]
+          elif $o.operation == "dequeue" then .[1:]
+          elif $o.operation == "remove" then (index($o.content // "")) as $i
+            | if $i == null then . else .[:$i] + .[$i+1:] end
+          elif $o.operation == "popAll" then []
+          else . end)
+        | map(select(startswith("<task-notification") | not)) | length' 2>/dev/null)"
+      case "$QUEUED" in ''|*[!0-9]*) QUEUED=0 ;; esac
+      # Ligne du premier prompt en file, parmi les prompts sans réponse en fin de fichier
+      # (le premier de la série est celui auquel on répond).
+      [ "$QUEUED" -gt 0 ] && LN="$(awk -v k="$QUEUED" '
+        /^### Réponse \(/ { n = 0 }
+        /^### Prompt \(/ { l[++n] = NR }
+        END { if (n > 1) { if (k > n - 1) k = n - 1; print l[n - k + 1] } }' "$FILE" 2>/dev/null)"
+    fi
+    case "$LN" in ''|*[!0-9]*) LN="" ;; esac
+    if [ -n "$LN" ] && [ "$LN" -gt 1 ] && TMP="$(mktemp)"; then
+      { head -n "$((LN - 1))" "$FILE"
+        printf '### Réponse (%s)\n\n%s\n\n' "$NOW" "${TEXT:-(réponse non récupérée)}"
+        tail -n "+$LN" "$FILE"; } >"$TMP" && cat "$TMP" >"$FILE"
+      rm -f "$TMP"
+    else
+      printf '\n### Réponse (%s)\n\n%s\n' "$NOW" "${TEXT:-(réponse non récupérée)}" >>"$FILE"
+    fi
     meta_set '.status="idle"'
     "$ORCH_ROOT/bin/orch" index >/dev/null 2>&1 || true
     ;;

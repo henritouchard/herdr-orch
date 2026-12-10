@@ -12,7 +12,9 @@ backend_prepare() { # <name> <dir>
   jq -n --arg hook "$ORCH_ROOT/hooks/orch-hook" --arg dir "$dir" --arg home "$ORCH_HOME" --arg coord "$coord" '{
     hooks: {
       UserPromptSubmit: [{hooks: [{type: "command", command: $hook}]}],
-      Stop:             [{hooks: [{type: "command", command: $hook}]}]
+      Stop:             [{hooks: [{type: "command", command: $hook}]}],
+      PreToolUse:       [{matcher: "AskUserQuestion", hooks: [{type: "command", command: $hook}]}],
+      PostToolUse:      [{matcher: "AskUserQuestion", hooks: [{type: "command", command: $hook}]}]
     },
     permissions: { allow: (
       ["Read(/" + $dir + "/**)", "Edit(/" + $dir + "/**)", "Write(/" + $dir + "/**)"]
