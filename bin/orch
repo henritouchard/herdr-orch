@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+# orch : coordinateur Claude Code + onglets Herdr.
+#
+# - Le coordinateur et chaque agent sont des sessions Claude Code interactives,
+#   chacune dans son propre onglet Herdr.
+# - Tout l'état vit dans $ORCH_HOME (défaut ~/.orch) en .md / .json :
+#     index.md                      un tableau des agents (lu par le coordinateur)
+#     topics.md                     index global des sujets abordés, par agent et session
+#     coord/                        le coordinateur, journalisé comme un agent
+#     agents/<nom>/meta.json        état machine (session, onglet, statut)
+#     agents/<nom>/prompt.md        demande initiale
+#     agents/<nom>/summary.md       résumé + sujets, tenu à jour par l'agent lui-même
+#     agents/<nom>/sessions/*.md    un fichier par session Claude : prompts + réponses
+set -euo pipefail
+
+ORCH_HOME="${ORCH_HOME:-$HOME/.orch}"
+ORCH_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+AGENTS="$ORCH_HOME/agents"
+COORD=coord
+mkdir -p "$AGENTS"
+
+die() { echo "orch: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "commande manquante : $1"; }
+now() { date '+%Y-%m-%d %H:%M'; }
+
+valid_name() {
+  [[ "$1" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || die "nom invalide '$1' (format : [a-z][a-z0-9_-]{0,31})"
+  [ "$1" != "$COORD" ] || die "'$COORD' est réservé au coordinateur"
+}
+
+agent_dir() { if [ "$1" = "$COORD" ]; then echo "$ORCH_HOME/$COORD"; else echo "$AGENTS/$1"; fi; }
+meta() { echo "$(agent_dir "$1")/meta.json"; }
+exists() { [ -f "$(meta "$1")" ]; }
+
+meta_set() { # meta_set <name> <jq filter> [jq args...]
+  local f tmp; f="$(meta "$1")"; shift
+  tmp="$(mktemp)"; jq "$@" "$f" >"$tmp" && mv "$tmp" "$f"
+}
+
+uuid() {
+  if command -v uuidgen >/dev/null; then uuidgen | tr 'A-Z' 'a-z'
+  else cat /proc/sys/kernel/random/uuid; fi
+}
+
+# Extrait la section "## Sujets" d'un summary.md : une ligne "- sujet" par sujet.
+topics_of() {
+  awk '/^## /{on = ($0 ~ /^## Sujets/)} on && /^[-*] /{sub(/^[-*] +/, ""); print}' "$1" 2>/dev/null || true
+}
+
+# Régénère index.md et topics.md à partir des fichiers des agents (aucun appel LLM).
+cmd_index() {
+  local tmp; tmp="$(mktemp)"
+  {
+    echo "# Agents"
+    echo
+    echo "| agent | statut | maj | sessions | but |"
+    echo "|---|---|---|---|---|"
+    for m in "$AGENTS"/*/meta.json; do
+      [ -e "$m" ] || continue
+      local n=$(jq -r .name "$m")
+      local ns=$(ls "$AGENTS/$n/sessions" 2>/dev/null | wc -l | tr -d ' ')
+      jq -r --arg ns "$ns" '"| \(.name) | \(.status) | \(.updated) | \($ns) | \(.goal|gsub("\n";" ")|.[0:90]) |"' "$m"
+    done
+    echo
+    echo "Détails : agents/<nom>/summary.md, puis agents/<nom>/sessions/*.md si besoin. Sujets : topics.md"
+  } >"$tmp"
+  mv "$tmp" "$ORCH_HOME/index.md"
+
+  tmp="$(mktemp)"
+  {
+    echo "# Index des sujets"
+    echo
+    echo "Généré depuis la section « ## Sujets » de chaque summary.md. Ne pas éditer à la main."
+    for d in "$ORCH_HOME/$COORD" "$AGENTS"/*; do
+      [ -f "$d/meta.json" ] || continue
+      local n=$(jq -r .name "$d/meta.json")
+      local last=$(ls -1 "$d/sessions" 2>/dev/null | tail -1)
+      local rel=${d#"$ORCH_HOME"/}
+      echo
+      echo "## $n  ($(jq -r .status "$d/meta.json"))"
+      echo
+      [ -n "$last" ] && echo "Dernière session : [$last]($rel/sessions/$last)"
+      local t; t="$(topics_of "$d/summary.md")"
+      if [ -n "$t" ]; then sed 's/^/- /' <<<"$t"; else echo "- (aucun sujet noté)"; fi
+    done
+  } >"$tmp"
+  mv "$tmp" "$ORCH_HOME/topics.md"
+}
+
+render() { # render <template> <name> <dir>
+  sed -e "s|{{NAME}}|$2|g" -e "s|{{DIR}}|$3|g" -e "s|{{ORCH_HOME}}|$ORCH_HOME|g" "$ORCH_ROOT/prompts/$1"
+}
+
+write_settings() { # <name> <dir> : hooks de journalisation + droits sur son dossier
+  local name="$1" dir="$2"
+  jq -n --arg hook "$ORCH_ROOT/hooks/orch-hook" --arg dir "$dir" --arg home "$ORCH_HOME" --arg coord "$([ "$name" = "$COORD" ] && echo 1)" '{
+    hooks: {
+      UserPromptSubmit: [{hooks: [{type: "command", command: $hook}]}],
+      Stop:             [{hooks: [{type: "command", command: $hook}]}]
+    },
+    permissions: { allow: (
+      ["Read(/" + $dir + "/**)", "Edit(/" + $dir + "/**)", "Write(/" + $dir + "/**)"]
+      + (if $coord == "1" then ["Read(/" + $home + "/**)", "Bash(orch:*)"] else [] end)
+    ) }
+  }' >"$dir/settings.json"
+}
+
+init_agent() { # <name> <cwd> <goal>
+  local name="$1" dir; dir="$(agent_dir "$1")"
+  mkdir -p "$dir/sessions"
+  jq -n --arg n "$name" --arg c "$2" --arg g "$3" --arg t "$(now)" \
+    '{name:$n, cwd:$c, goal:$g, status:"starting", session_id:null, sessions:[], created:$t, updated:$t}' >"$dir/meta.json"
+  [ -f "$dir/summary.md" ] || printf '# %s\n\n## But\n\n%s\n\n## Sujets\n\n## Fait\n\n## En cours / questions\n' "$name" "$3" >"$dir/summary.md"
+  write_settings "$name" "$dir"
+}
+
+# Crée un onglet Herdr et y démarre claude avec les hooks. Arguments claude en plus après <focus>.
+open_tab() { # <name> <cwd> <focus:0|1> [claude args...]
+  local name="$1" cwd="$2" focus="$3"; shift 3
+  need herdr; need jq
+  [ "${HERDR_ENV:-}" = 1 ] || die "à lancer depuis un pane Herdr (HERDR_ENV=1 absent)"
+  local dir ws="${HERDR_WORKSPACE_ID:-}"; dir="$(agent_dir "$name")"
+  local args=(tab create --cwd "$cwd" --label "$name" --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")
+  [ "$focus" = 1 ] && args+=(--focus) || args+=(--no-focus)
+  [ -n "$ws" ] && args+=(--workspace "$ws")
+  local res pane
+  res="$(herdr "${args[@]}")"
+  pane="$(jq -r '.result.root_pane.pane_id // empty' <<<"$res")"
+  [ -n "$pane" ] || die "herdr tab create n'a pas renvoyé de pane : $res"
+  meta_set "$name" '.pane=$p | .workspace=$w | .tab=($r.result.tab.tab_id // $r.result.tab.id // null)' \
+    --arg p "$pane" --arg w "$ws" --argjson r "$res"
+  [ "${1:-}" = --session-id ] && meta_set "$name" '.session_id=$s' --arg s "$2"
+  local tpl=agent.md; [ "$name" = "$COORD" ] && tpl=coordinator.md
+  render "$tpl" "$name" "$dir" >"$dir/system-prompt.md"
+  # Fichiers plutôt que texte inline : herdr tape la commande dans le shell (limite de ligne macOS).
+  herdr agent start "$name" --kind claude --pane "$pane" -- \
+    --settings "$dir/settings.json" --add-dir "$dir" -n "$name" \
+    --append-system-prompt-file "$dir/system-prompt.md" "$@" >/dev/null
+}
+
+live() { herdr agent get "$1" >/dev/null 2>&1; }
+
+# --- commandes ---------------------------------------------------------------
+
+cmd_up() { # up [--resume] : ouvre (ou rejoint) l'onglet fixe du coordinateur
+  if live "$COORD"; then herdr agent focus "$COORD" >/dev/null; echo "coordinateur déjà ouvert"; return; fi
+  exists "$COORD" || init_agent "$COORD" "$ORCH_HOME" "Coordonner les agents"
+  write_settings "$COORD" "$(agent_dir "$COORD")"
+  cmd_index
+  if [ "${1:-}" = --resume ] && [ "$(jq -r '.session_id // empty' "$(meta "$COORD")")" ]; then
+    open_tab "$COORD" "$ORCH_HOME" 1 --resume "$(jq -r .session_id "$(meta "$COORD")")"
+  else
+    open_tab "$COORD" "$ORCH_HOME" 1 --session-id "$(uuid)"
+  fi
+  echo "coordinateur ouvert dans l'onglet '$COORD'"
+}
+
+cmd_spawn() { # spawn <name> [--cwd DIR] <prompt...|->
+  local name="${1:-}"; shift || true
+  [ -n "$name" ] || die "usage : orch spawn <nom> [--cwd DIR] <demande | ->"
+  valid_name "$name"
+  local cwd="$PWD"
+  if [ "${1:-}" = --cwd ]; then cwd="$(cd "$2" && pwd)"; shift 2; fi
+  local prompt
+  if [ "${1:-}" = - ] || [ $# -eq 0 ]; then prompt="$(cat)"; else prompt="$*"; fi
+  [ -n "$prompt" ] || die "demande vide"
+  exists "$name" && die "l'agent '$name' existe déjà (orch send / orch reopen)"
+
+  init_agent "$name" "$cwd" "$prompt"
+  local dir; dir="$(agent_dir "$name")"
+  printf '# %s\n\nCréé : %s\ncwd : %s\n\n## Demande\n\n%s\n' "$name" "$(now)" "$cwd" "$prompt" >"$dir/prompt.md"
+  cmd_index
+  open_tab "$name" "$cwd" 0 --session-id "$(uuid)"
+  herdr agent prompt "$name" "$prompt" >/dev/null
+  echo "agent '$name' lancé dans un onglet Herdr. Y aller : orch focus $name"
+}
+
+cmd_send() { # send <name> <texte...|->
+  local name="${1:-}"; shift || true
+  exists "$name" || die "agent inconnu : $name"
+  local text; if [ "${1:-}" = - ] || [ $# -eq 0 ]; then text="$(cat)"; else text="$*"; fi
+  live "$name" || { echo "orch: l'onglet de '$name' est fermé, je le rouvre" >&2; cmd_reopen "$name"; }
+  herdr agent prompt "$name" "$text" >/dev/null
+  echo "envoyé à '$name'"
+}
+
+cmd_new_session() { # new <name> <texte...> : même agent, nouvelle session Claude (contexte vierge)
+  local name="${1:-}"; shift || true
+  exists "$name" || die "agent inconnu : $name"
+  live "$name" && die "'$name' tourne encore : ferme son onglet (/exit) avant une nouvelle session"
+  open_tab "$name" "$(jq -r .cwd "$(meta "$name")")" 0 --session-id "$(uuid)"
+  [ $# -gt 0 ] && herdr agent prompt "$name" "$*" >/dev/null
+  echo "nouvelle session pour '$name'"
+}
+
+cmd_reopen() { # rouvre un onglet fermé en reprenant la dernière session Claude
+  local name="$1"; exists "$name" || die "agent inconnu : $name"
+  live "$name" && { echo "'$name' est déjà ouvert"; return; }
+  local sid; sid="$(jq -r '.session_id // empty' "$(meta "$name")")"
+  [ -n "$sid" ] || die "aucune session connue pour '$name'"
+  open_tab "$name" "$(jq -r .cwd "$(meta "$name")")" 0 --resume "$sid"
+}
+
+cmd_recap() { # recap <name> [--full]
+  local name="$1" dir; dir="$(agent_dir "$1")"; exists "$name" || die "agent inconnu : $name"
+  cat "$dir/summary.md"
+  local last; last="$(ls -1 "$dir/sessions"/*.md 2>/dev/null | tail -1)"
+  [ -n "$last" ] || return 0
+  echo
+  if [ "${2:-}" = --full ]; then
+    for f in "$dir/sessions"/*.md; do cat "$f"; echo; done
+  else
+    echo "--- dernier échange ($(basename "$last")) ---"
+    local start; start="$(grep -n '^### Prompt' "$last" | tail -1 | cut -d: -f1)"
+    tail -n +"${start:-1}" "$last"
+  fi
+}
+
+cmd_status() { # statut live herdr + statut journalisé
+  cmd_index
+  for m in "$AGENTS"/*/meta.json; do
+    [ -e "$m" ] || continue
+    local n; n="$(jq -r .name "$m")"
+    local s="fermé"
+    live "$n" && s="$(herdr agent get "$n" | jq -r '.result.agent.status // .result.status // "?"')"
+    printf '%-20s %-10s %s\n' "$n" "$s" "$(jq -r .status "$m")"
+  done
+}
+
+cmd_done() {
+  exists "$1" || die "agent inconnu : $1"
+  meta_set "$1" '.status="done" | .updated=$t' --arg t "$(now)"; cmd_index; echo "'$1' marqué terminé"
+}
+
+usage() {
+  cat <<EOF
+orch : coordinateur Claude Code + onglets Herdr   (état : $ORCH_HOME)
+
+  orch up [--resume]                  ouvre l'onglet fixe du coordinateur
+  orch spawn <nom> [--cwd D] <txt|->  nouvel agent dans un onglet Herdr
+  orch send <nom> <txt|->             message à un agent (rouvre son onglet si fermé)
+  orch focus <nom>                    bascule sur l'onglet de l'agent
+  orch list                           index des agents (index.md)
+  orch topics                         index des sujets (topics.md)
+  orch status                         état live (herdr) + état journalisé
+  orch recap <nom> [--full]           résumé + dernier échange (ou tout)
+  orch live <nom> [lignes]            écran actuel de l'agent
+  orch reopen <nom>                   rouvre un onglet fermé (claude --resume)
+  orch new <nom> [txt]                nouvelle session (contexte vierge) pour un agent
+  orch done <nom>                     marque l'agent comme terminé
+EOF
+}
+
+sub="${1:-help}"; shift || true
+case "$sub" in
+  up) cmd_up "$@" ;;
+  spawn) cmd_spawn "$@" ;;
+  send) cmd_send "$@" ;;
+  new) cmd_new_session "$@" ;;
+  focus) herdr agent focus "${1:?nom}" >/dev/null || die "onglet introuvable (orch reopen $1)" ;;
+  list|ls) cmd_index; cat "$ORCH_HOME/index.md" ;;
+  topics) cmd_index; cat "$ORCH_HOME/topics.md" ;;
+  index) cmd_index ;;
+  status) cmd_status ;;
+  recap) cmd_recap "${1:?nom}" "${2:-}" ;;
+  live) herdr agent read "${1:?nom}" --source recent-unwrapped --lines "${2:-60}" ;;
+  reopen) cmd_reopen "${1:?nom}" ;;
+  done) cmd_done "${1:?nom}" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

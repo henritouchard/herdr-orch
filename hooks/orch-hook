@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Hook Claude Code (UserPromptSubmit + Stop) pour orch.
+# Inactif si ORCH_AGENT n'est pas défini (variable posée par orch sur l'onglet Herdr).
+# Écrit chaque prompt et chaque réponse finale dans un fichier .md par session :
+#   $ORCH_HOME/agents/<nom>/sessions/<date>_<session8>.md
+# Ne doit jamais bloquer Claude : toute erreur est avalée.
+set -uo pipefail
+
+[ -n "${ORCH_AGENT:-}" ] || exit 0
+ORCH_HOME="${ORCH_HOME:-$HOME/.orch}"
+ORCH_ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+if [ "$ORCH_AGENT" = coord ]; then DIR="$ORCH_HOME/coord"; else DIR="$ORCH_HOME/agents/$ORCH_AGENT"; fi
+META="$DIR/meta.json"
+[ -f "$META" ] || exit 0
+
+INPUT="$(cat)"
+field() { jq -r "$1 // empty" <<<"$INPUT"; }
+EVENT="$(field .hook_event_name)"
+SID="$(field .session_id)"
+[ -n "$SID" ] || exit 0
+NOW="$(date '+%Y-%m-%d %H:%M')"
+
+meta_set() { local tmp; tmp="$(mktemp)"; jq "$@" "$META" >"$tmp" && mv "$tmp" "$META"; }
+
+# Fichier de la session : créé au premier événement de chaque nouvelle session Claude.
+mkdir -p "$DIR/sessions"
+FILE="$(ls -1 "$DIR/sessions"/*_"${SID:0:8}".md 2>/dev/null | head -1)"
+if [ -z "$FILE" ]; then
+  FILE="$DIR/sessions/$(date '+%Y-%m-%d_%H%M')_${SID:0:8}.md"
+  printf '# %s : session %s\n\nDébut : %s\nSession Claude : %s\ncwd : %s\n' \
+    "$ORCH_AGENT" "${SID:0:8}" "$NOW" "$SID" "$(field .cwd)" >"$FILE"
+  meta_set '.sessions += [{id:$s, file:$f, started:$t}]' --arg s "$SID" --arg f "sessions/$(basename "$FILE")" --arg t "$NOW"
+fi
+meta_set '.session_id=$s | .updated=$t' --arg s "$SID" --arg t "$NOW"
+
+case "$EVENT" in
+  UserPromptSubmit)
+    printf '\n### Prompt (%s)\n\n%s\n' "$NOW" "$(field .prompt)" >>"$FILE"
+    meta_set '.status="working"'
+    ;;
+  Stop)
+    TEXT="$(field .last_assistant_message)"
+    if [ -z "$TEXT" ]; then
+      # Repli : texte des messages assistant depuis le dernier vrai prompt utilisateur.
+      TP="$(field .transcript_path)"
+      [ -f "$TP" ] && TEXT="$(jq -rs '
+        def is_prompt: .type=="user" and ((.message.content|type)=="string"
+          or ((.message.content|type)=="array" and any(.message.content[]; .type=="text")));
+        (map(is_prompt) | rindex(true) // -1) as $i
+        | .[($i+1):] | map(select(.type=="assistant") | .message.content[]? | select(.type=="text") | .text)
+        | join("\n\n")' "$TP" 2>/dev/null)"
+    fi
+    printf '\n### Réponse (%s)\n\n%s\n' "$NOW" "${TEXT:-(réponse non récupérée)}" >>"$FILE"
+    meta_set '.status="idle"'
+    "$ORCH_ROOT/bin/orch" index >/dev/null 2>&1 || true
+    ;;
+esac
+exit 0
