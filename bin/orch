@@ -146,7 +146,11 @@ cmd_index() { # régénère index.md et topics.md (aucun appel LLM)
 # --- création / lancement ------------------------------------------------------
 
 render() { # render <template> <name> <dir>
-  sed -e "s|{{NAME}}|$2|g" -e "s|{{DIR}}|$3|g" -e "s|{{ORCH_HOME}}|$ORCH_HOME|g" "$ORCH_ROOT/prompts/$1"
+  local ctx
+  ctx="$(jq -r '(.context_files // []) | if length == 0 then "- (aucun fichier de contexte détecté)" else map("- " + .) | join("\n") end' "$ORCH_HOME/config.json")"
+  # Les lignes de contexte remplacent la ligne {{CONTEXT_FILES}} entière (awk : pas d'échappement sed).
+  sed -e "s|{{NAME}}|$2|g" -e "s|{{DIR}}|$3|g" -e "s|{{ORCH_HOME}}|$ORCH_HOME|g" -e "s|{{PROJ_ROOT}}|$PROJ_ROOT|g" "$ORCH_ROOT/prompts/$1" |
+    awk -v ctx="$ctx" '$0 == "{{CONTEXT_FILES}}" {print ctx; next} {print}'
 }
 
 init_agent() { # <name> <cwd> <goal> <backend>
@@ -447,6 +451,25 @@ cmd_hooks() { # hooks <install|uninstall|status> [backend]
   done
 }
 
+# Fichiers de contexte d'un projet existant, en chemins absolus : consignes d'agents, README,
+# et tout .agents/ hors de l'état orch.
+detect_context() { # <root> → tableau JSON
+  local root="$1" f
+  {
+    for f in AGENTS.md CLAUDE.md GEMINI.md .claude/CLAUDE.md README.md README README.rst; do
+      [ -f "$root/$f" ] && echo "$root/$f"
+    done
+    [ -d "$root/.agents" ] && find "$root/.agents" -path "$root/.agents/orch" -prune -o -type f -print 2>/dev/null | sort | head -20
+  } | jq -R . | jq -s .
+}
+
+# Le dossier est-il déjà de confiance pour Claude Code ? Lecture seule de ~/.claude.json.
+# La confiance d'un dossier parent ne suffit pas (constaté : ~ de confiance, ~/Projects/x redemande).
+claude_trusted() { # <root>
+  local cfg="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+  [ -f "$cfg" ] && [ "$(jq -r --arg r "$1" '.projects[$r].hasTrustDialogAccepted // false' "$cfg" 2>/dev/null)" = true ]
+}
+
 cmd_init() { # init [dossier] [--name N] [--backend B]
   local root="$PWD" name="" backend="claude"
   while [ $# -gt 0 ]; do case "$1" in
@@ -455,6 +478,7 @@ cmd_init() { # init [dossier] [--name N] [--backend B]
     -*) die "option inconnue : $1" ;;
     *) root="$(cd "$1" && pwd)"; shift ;;
   esac; done
+  [ -z "$name" ] && [ -f "$root/.agents/orch/config.json" ] && name="$(jq -r .name "$root/.agents/orch/config.json")"
   [ -n "$name" ] || name="$(basename "$root" | tr 'A-Z' 'a-z' | sed -e 's/[^a-z0-9-]/-/g' -e 's/^[^a-z]*//' | cut -c1-12 | sed 's/-*$//')"
   [[ "$name" =~ ^[a-z][a-z0-9-]{0,11}$ ]] || die "nom de projet invalide '$name' (--name, [a-z][a-z0-9-], 12 caractères max)"
   local other; other="$(registry_get "$name")"
@@ -462,12 +486,19 @@ cmd_init() { # init [dossier] [--name N] [--backend B]
 
   local home="$root/.agents/orch"
   mkdir -p "$home/agents"
+  local ctx; ctx="$(detect_context "$root")"
   if [ -f "$home/config.json" ]; then
-    echo "projet déjà initialisé : $home"
+    # Idempotent : nom, backend et racine gardés, seule la liste des fichiers de contexte est rafraîchie.
+    local tmp0; tmp0="$(mktemp)"
+    jq --argjson c "$ctx" '.context_files=$c' "$home/config.json" >"$tmp0" && mv "$tmp0" "$home/config.json"
+    name="$(jq -r .name "$home/config.json")"; backend="$(jq -r '.backend // "claude"' "$home/config.json")"
+    echo "projet déjà initialisé : $home (contexte rafraîchi)"
   else
-    jq -n --arg n "$name" --arg r "$root" --arg b "$backend" '{name:$n, root:$r, backend:$b}' >"$home/config.json"
+    jq -n --arg n "$name" --arg r "$root" --arg b "$backend" --argjson c "$ctx" \
+      '{name:$n, root:$r, backend:$b, context_files:$c}' >"$home/config.json"
     echo "projet '$name' initialisé : $home (backend $backend)"
   fi
+  jq -r '.context_files | if length == 0 then "contexte : aucun fichier détecté" else "contexte : " + (map(sub(".*/"; "")) | join(", ")) end' "$home/config.json"
   mkdir -p "$(dirname "$REGISTRY")"; [ -s "$REGISTRY" ] || echo '{}' >"$REGISTRY"
   local tmp; tmp="$(mktemp)"
   jq --arg n "$name" --arg r "$root" '.[$n]=$r' "$REGISTRY" >"$tmp" && mv "$tmp" "$REGISTRY"
@@ -482,8 +513,45 @@ cmd_init() { # init [dossier] [--name N] [--backend B]
   ORCH_HOME="$home"; load_project
   cmd_index
   load_backend "$backend"; check_hooks
-  [ "$backend" = claude ] && echo "rappel : au premier lancement, Claude Code demande de faire confiance au dossier. Lance « claude » une fois dans $root et accepte (ou réponds dans l'onglet coord au premier « orch up »)."
-  echo "ensuite : « orch up » depuis un pane Herdr dans ce projet, ou « orch up $name » de n'importe où"
+  if [ -z "${ORCH_QUIET_NEXT:-}" ] && [ "$backend" = claude ] && ! claude_trusted "$root"; then
+    echo "rappel : au premier lancement, Claude Code demande de faire confiance au dossier. Lance « claude » une fois dans $root et accepte (ou réponds dans l'onglet coord au premier « orch up »), ou utilise « orch setup »."
+  fi
+  [ -n "${ORCH_QUIET_NEXT:-}" ] || echo "ensuite : « orch up » depuis un pane Herdr dans ce projet, ou « orch up $name » de n'importe où"
+  INIT_NAME="$name"; INIT_ROOT="$root"; INIT_BACKEND="$backend"
+}
+
+# Adopte un projet existant : init + question de confiance de Claude réglée une fois, à la main.
+cmd_setup() { # setup [dossier] [--name N] [--backend B] [--no-trust]
+  local trust=1 args=()
+  while [ $# -gt 0 ]; do case "$1" in
+    --no-trust) trust=0; shift ;;
+    --name|--backend) args+=("$1" "$2"); shift 2 ;;
+    -*) die "option inconnue : $1" ;;
+    *) [ -d "$1" ] || die "dossier introuvable : $1"; args+=("$1"); shift ;;
+  esac; done
+  ORCH_QUIET_NEXT=1 cmd_init "${args[@]}"
+  local top; top="$(git -C "$INIT_ROOT" rev-parse --show-toplevel 2>/dev/null || true)"
+  [ -z "$top" ] || [ "$top" = "$INIT_ROOT" ] || echo "note : $INIT_ROOT est dans le dépôt git $top (c'est voulu ?)"
+  if [ "$INIT_BACKEND" = claude ] && [ "$trust" = 1 ]; then
+    if claude_trusted "$INIT_ROOT"; then
+      echo "confiance Claude : déjà accordée pour $INIT_ROOT"
+    elif [ -t 0 ] && [ -t 1 ]; then
+      need claude
+      echo
+      echo "Claude Code va s'ouvrir dans $INIT_ROOT pour la question de confiance du dossier."
+      echo "Réponds « Yes, I trust this folder » puis tape /exit."
+      read -r -p "Entrée pour continuer (Ctrl-C pour annuler) " _
+      (cd "$INIT_ROOT" && claude) || true
+      if claude_trusted "$INIT_ROOT"; then echo "confiance Claude : ok"
+      else echo "confiance Claude : pas accordée. Tu pourras répondre dans l'onglet coord au premier « orch up »."; fi
+    else
+      echo "pas de terminal interactif : question de confiance non réglée (lance « claude » une fois dans $INIT_ROOT)"
+    fi
+  elif [ "$INIT_BACKEND" = claude ] && ! claude_trusted "$INIT_ROOT"; then
+    echo "confiance Claude : non réglée (--no-trust). Lance « claude » une fois dans $INIT_ROOT, ou réponds dans l'onglet coord au premier « orch up »."
+  fi
+  echo
+  echo "projet '$INIT_NAME' prêt. Ensuite : orch up $INIT_NAME"
 }
 
 cmd_projects() {
@@ -500,7 +568,9 @@ usage() {
 orch : coordinateur d'agents + onglets Herdr
 
 Setup
-  orch init [dossier] [--name N] [--backend B]      initialise un projet (.agents/orch/)
+  orch setup [dossier] [--name N] [--backend B] [--no-trust]
+                                                    adopte un projet (existant ou non) : init + confiance Claude
+  orch init [dossier] [--name N] [--backend B]      initialise un projet (.agents/orch/), relançable
   orch projects                                     projets enregistrés
   orch hooks <install|uninstall|status> [B]         hooks de journalisation (codex, gemini)
 
@@ -522,11 +592,12 @@ EOF
 
 sub="${1:-help}"; shift || true
 case "$sub" in
-  init|projects|hooks|up|help|-h|--help) ;;
+  init|setup|projects|hooks|up|help|-h|--help) ;;
   *) load_project ;;
 esac
 case "$sub" in
   init) cmd_init "$@" ;;
+  setup) cmd_setup "$@" ;;
   projects) cmd_projects ;;
   up) cmd_up "$@" ;;
   spawn) cmd_spawn "$@" ;;

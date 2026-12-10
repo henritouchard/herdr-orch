@@ -19,6 +19,20 @@ Dépendances : `herdr`, `jq`, `bash`, et la CLI de ton agent (`claude`, `codex`,
 
 **Une fois par projet**
 
+Pour adopter un projet, existant ou non, la façon recommandée est `orch setup` :
+
+```bash
+orch setup ~/code/mon-api              # init + question de confiance de Claude réglée une fois
+orch setup ~/code/mon-api --name api   # en choisissant le nom (12 caractères max)
+orch up api
+```
+
+`orch setup` fait `orch init` sur le dossier, puis, avec le backend claude, ouvre une fois Claude Code dans le projet si le dossier n'est pas encore de confiance (lu dans `~/.claude.json`, jamais modifié) : réponds Yes puis `/exit`. `--no-trust` saute cette étape.
+
+orch repère les fichiers de contexte du projet (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `README.md`, `.agents/` hors orch) et les note dans `config.json` (`context_files`). Le coordinateur les lit au premier échange pour comprendre le projet ; les agents sont priés d'en respecter les conventions. Relancer `orch init` ou `orch setup` rafraîchit cette liste sans rien casser.
+
+`orch init` seul reste possible :
+
 ```bash
 cd ~/code/mon-api
 orch init                              # nom = nom du dossier, backend claude
@@ -27,7 +41,7 @@ orch init --name api --backend codex   # ou en choisissant
 
 Ça crée `.agents/orch/` à la racine du projet, l'ajoute à `.git/info/exclude` (ton `.gitignore` n'est pas touché), et enregistre le projet dans `~/.agents/orch-projects.json`.
 
-Avec Claude Code : au premier lancement dans un projet, Claude demande de faire confiance au dossier. Lance `claude` une fois dans le projet et accepte (ou réponds dans l'onglet coord au premier `orch up`). Tant que ce n'est pas fait, les agents restent bloqués : orch garde leur demande en attente et `orch send <nom>` l'envoie une fois la question réglée.
+Avec Claude Code : au premier lancement dans un projet, Claude demande de faire confiance au dossier. `orch setup` s'en charge ; sinon lance `claude` une fois dans le projet et accepte (ou réponds dans l'onglet coord au premier `orch up`). Tant que ce n'est pas fait, les agents restent bloqués : orch garde leur demande en attente et `orch send <nom>` l'envoie une fois la question réglée.
 
 **Au quotidien**
 
