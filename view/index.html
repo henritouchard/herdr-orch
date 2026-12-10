@@ -149,6 +149,22 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 #reply .bar .grow { flex: 1; }
 /* ligne d'état sous la zone de saisie : contexte de la session et position git */
 #reply .bar { flex-wrap: wrap; }
+/* menu des commandes slash, au-dessus de la zone de réponse */
+#reply .col { position: relative; }
+#slash { position: absolute; left: 0; right: 0; bottom: 100%; margin-bottom: 6px; max-height: 42vh; overflow: auto; z-index: 5;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 -6px 24px rgba(0,0,0,.16); font-size: 13px; }
+#slash[hidden] { display: none; }
+#slash .sl-item { display: flex; gap: 10px; align-items: baseline; padding: 3px 12px; cursor: pointer; }
+#slash .sl-item.sel { background: var(--sel); box-shadow: inset 2px 0 0 var(--accent); }
+#slash .sl-name { flex: none; white-space: nowrap; }
+#slash .sl-hint, #slash .sl-desc, #slash .sl-note { color: var(--muted); }
+#slash .sl-desc { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#slash .sl-tag { flex: none; font-size: 11px; border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; color: var(--muted); }
+#slash .sl-tag.warn { color: var(--blocked); border-color: var(--blocked); }
+#slash .sl-note { position: sticky; bottom: 0; background: var(--panel); border-top: 1px solid var(--line); padding: 4px 12px; font-size: 12px; }
+/* encadré de touches affiché après une commande slash : même encadré que le déblocage, sans l'alerte */
+#unblock.term { background: var(--panel); }
+#unblock.term h3 { color: var(--text); }
 #reply .bar #status { min-width: 0; }
 #stat { display: flex; align-items: center; gap: 14px; flex: none; font-size: 12px; white-space: nowrap; }
 #stat:empty { display: none; }
@@ -177,14 +193,14 @@ dialog textarea { min-height: 140px; }
   <header><h1>orch view</h1></header>
   <input id="filter" placeholder="Filtrer (noms, sujets)  /" autocomplete="off">
   <div id="tree"></div>
-  <div class="hint"><kbd>j</kbd> <kbd>k</kbd> agent suivant / précédent · <kbd>/</kbd> filtre · <kbd>Ctrl</kbd>+<kbd>Entrée</kbd> envoie · <kbd>Ctrl</kbd>+<kbd>&lt;</kbd> dictée</div>
+  <div class="hint"><kbd>j</kbd> <kbd>k</kbd> agent suivant / précédent · <kbd>/</kbd> filtre · <kbd>Ctrl</kbd>+<kbd>Entrée</kbd> envoie · <kbd>Ctrl</kbd>+<kbd>D</kbd> dictée</div>
 </aside>
 <main>
   <div id="head"></div>
   <pre id="live" class="mono"></pre>
   <div id="unblock"><div class="col">
-    <h3>L'agent attend une réponse</h3>
-    <div style="color:var(--muted);font-size:13px">Lis sa question ci-dessous et réponds avec les touches : ↑ ↓ pour choisir, Entrée pour valider, Échap pour refuser ou annuler.</div>
+    <h3 id="ubTitle">L'agent attend une réponse</h3>
+    <div id="ubHelp" style="color:var(--muted);font-size:13px">Lis sa question ci-dessous et réponds avec les touches : ↑ ↓ pour choisir, Entrée pour valider, Échap pour refuser ou annuler.</div>
     <pre id="ubScreen" class="mono"></pre>
     <div class="keys">
       <button data-k="up">↑</button><button data-k="down">↓</button><button data-k="enter" class="primary">Entrée</button>
@@ -193,11 +209,13 @@ dialog textarea { min-height: 140px; }
       <button data-k="y">y</button><button data-k="n">n</button>
       <input id="ubText" placeholder="Réponse libre, puis Entrée" autocomplete="off">
       <span id="ubStatus" style="color:var(--muted);font-size:13px"></span>
+      <button id="ubClose" hidden>Fermer</button>
     </div>
   </div></div>
   <div id="body"><div class="empty">Choisis un agent à gauche.</div></div>
   <div id="reply" hidden>
     <div class="col">
+      <div id="slash" hidden></div>
       <textarea id="text" placeholder="Répondre à l'agent…"></textarea>
       <div class="bar"><span id="stat"></span><span id="status" class="grow"></span><button id="send" class="primary">Envoyer</button></div>
     </div>
@@ -485,8 +503,16 @@ function renderBadges(a) {
   const fo = $("[data-act=focus]"); if (fo) fo.hidden = closed;
   const lv = $("[data-act=live]"); if (lv) lv.hidden = closed;
   const ub = $("#unblock"), wasOn = ub.classList.contains("on");
-  ub.classList.toggle("on", a.live === "blocked");
-  if (a.live === "blocked" && !wasOn) { $("#ubStatus").textContent = ""; refreshUnblock(); }
+  // Après une commande slash, le même encadré montre le terminal : sa sortie n'est pas dans la conversation.
+  const blocked = a.live === "blocked", term = !blocked && !!a.live && !!state.term && state.term.key === selKey();
+  ub.classList.toggle("on", blocked || term);
+  ub.classList.toggle("term", term);
+  $("#ubClose").hidden = !term;
+  $("#ubTitle").textContent = term ? `Terminal de l'agent après /${state.term.cmd}` : "L'agent attend une réponse";
+  $("#ubHelp").textContent = term
+    ? "Cette commande s'affiche dans le terminal, pas dans la conversation. Si elle attend un choix, réponds avec les touches (↑ ↓, Entrée, Échap pour annuler), puis ferme."
+    : "Lis sa question ci-dessous et réponds avec les touches : ↑ ↓ pour choisir, Entrée pour valider, Échap pour refuser ou annuler.";
+  if ((blocked || term) && !wasOn) { $("#ubStatus").textContent = ""; refreshUnblock(); }
 }
 
 // ---------- déblocage sans terminal ----------
@@ -520,7 +546,7 @@ function renderAgent(scrollBottom) {
   const d = state.agent; if (!d) return;
   const m = d.meta || {};
   $("#reply").hidden = false;
-  $("#text").placeholder = `Répondre à ${d.name}…  (Ctrl+Entrée)`;
+  $("#text").placeholder = `Répondre à ${d.name}…  (Ctrl+Entrée envoie, Ctrl+D dicte, / commandes)`;
   // Titre donné au lancement, sinon le nom. Avec un titre, le détail (résumé, à défaut la demande) est replié.
   const titled = !!m.title && m.title !== d.name;
   const fold = m.summary ? { label: "Résumé de la tâche", text: m.summary } : titled && m.goal ? { label: "Demande initiale", text: m.goal } : null;
@@ -713,18 +739,149 @@ $("#reply").addEventListener("click", e => { if (e.target.dataset.act2 === "focu
 
 async function send() {
   const t = $("#text"), btn = $("#send"), st = $("#status");
-  const text = t.value.trim();
+  let text = t.value.trim();
   if (!text || !state.sel || !state.sel.a) return;
+  // Commande connue de l'agent : envoyée telle quelle, Claude Code l'exécute. « /mot » inconnu : Claude Code
+  // le refuserait (« Unknown command ») et le message serait perdu ; une espace devant le fait partir comme texte.
+  const sl = slashOf(text), key = selKey();
+  let okMsg = "Envoyé";
+  if (sl && sl.cmd) okMsg = `Commande /${sl.cmd.name} envoyée`;
+  else if (sl && sl.unknown) { text = " " + text; okMsg = `Envoyé comme texte : /${sl.token} n'est pas une commande de cet agent`; }
+  $("#slash").hidden = true;
   btn.disabled = true; st.className = "grow"; st.textContent = "Envoi…";
   try {
     const r = await api("/api/send", { p: state.sel.p, a: state.sel.a, text });
-    if (showResult(r, "Envoyé")) t.value = "";
+    if (showResult(r, okMsg)) {
+      t.value = "";
+      // Commande intégrée : sa sortie (ou son écran de choix) n'existe que dans le terminal, on le montre.
+      if (sl && sl.cmd && sl.cmd.kind === "builtin" && !r.blocked && key === selKey()) { state.term = { key, cmd: sl.cmd.name }; setTimeout(refreshUnblock, 700); }
+    }
   } catch (e) { st.className = "grow err"; st.textContent = e.message; }
   btn.disabled = false;
   loadAgent(false); loadProjects();
 }
 $("#send").addEventListener("click", send);
 $("#text").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); send(); } });
+
+// ---------- commandes slash ----------
+// « / » en tout début de message propose les commandes de l'agent (backend claude : liste donnée par Claude Code
+// pour son répertoire de travail, voir /api/commands). ↑ ↓ choisissent, Tab ou Entrée complètent, Échap ferme.
+// Ctrl+Entrée envoie comme toujours ; la dictée (Ctrl+D, Échap pendant une dictée) passe avant, en capture.
+const slash = { key: "", data: null, at: 0, loading: "", items: [], i: 0, q: null, dismissed: null };
+const selKey = () => state.sel && state.sel.a ? state.sel.p + "/" + state.sel.a : "";
+const slashOn = () => !!(state.agent && state.agent.meta && state.agent.meta.backend === "claude" && state.agent.name === (state.sel || {}).a);
+async function loadCommands() {
+  const key = selKey();
+  if (!key || !slashOn() || slash.loading === key) return;
+  if (slash.key === key && slash.data && Date.now() - slash.at < 60000) return;
+  if (slash.key !== key) { slash.key = key; slash.data = null; }
+  slash.loading = key;
+  try {
+    const d = await api(`/api/commands?p=${encodeURIComponent(state.sel.p)}&a=${encodeURIComponent(state.sel.a)}`);
+    if (slash.key === key) { slash.data = d; slash.at = Date.now(); }
+  } catch (e) { /* pas de liste : pas de menu, le message part tel quel */ }
+  if (slash.loading === key) slash.loading = "";
+  slashUpdate();
+}
+const slashData = () => slashOn() && slash.key === selKey() && slash.data && slash.data.supported ? slash.data : null;
+// Texte commençant par « / » : commande connue, ou mot inconnu (liste complète seulement), sinon null.
+function slashOf(text) {
+  const d = slashData(), m = /^\/(\S+)/.exec(text);
+  if (!d || !m) return null;
+  const cmd = d.commands.find(c => c.name === m[1] || (c.aliases || []).includes(m[1]));
+  if (cmd) return { cmd, token: m[1] };
+  // Un chemin (/tmp/x) part tel quel : Claude Code le prend déjà pour du texte.
+  return d.partial || m[1].includes("/") ? null : { unknown: true, token: m[1] };
+}
+// Ce qui est tapé après le « / », si le curseur est encore dans le premier mot d'un message qui commence par « / ».
+function slashQuery() {
+  const t = $("#text"), c = t.selectionStart;
+  if (document.activeElement !== t || t.value[0] !== "/" || t.selectionEnd !== c || c < 1) return null;
+  const head = t.value.slice(1, c);
+  return /[\s\/]/.test(head) ? null : head.toLowerCase();
+}
+function slashUpdate() {
+  const el = $("#slash"), q = slashQuery();
+  if (q === null || !slashOn() || slash.dismissed === $("#text").value) { el.hidden = true; slash.items = []; return; }
+  slash.dismissed = null;
+  const d = slashData();
+  if (!d) {
+    slash.items = [];
+    el.hidden = slash.loading !== selKey();
+    el.innerHTML = `<div class="sl-note">Chargement des commandes de l'agent…</div>`;
+    loadCommands();
+    return;
+  }
+  const rank = c => {
+    const names = [c.name, ...(c.aliases || [])];
+    if (names.includes(q)) return 0;
+    if (names.some(n => n.startsWith(q))) return 1;
+    if (names.some(n => n.split(":").pop().startsWith(q))) return 2;
+    return names.some(n => n.includes(q)) ? 3 : -1;
+  };
+  const items = d.commands.map(c => [rank(c), c]).filter(x => x[0] >= 0).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+  if (slash.q !== q) slash.i = 0;
+  slash.q = q; slash.items = items; slash.i = Math.min(slash.i, Math.max(items.length - 1, 0));
+  if (!items.length) { el.hidden = true; return; }
+  el.innerHTML = items.map((c, i) => {
+    const alias = (c.aliases || []).find(a => a.startsWith(q) && !c.name.startsWith(q));
+    return `<div class="sl-item${i === slash.i ? " sel" : ""}" data-i="${i}"><span class="sl-name mono">/${esc(c.name)}</span>`
+      + (c.hint ? `<span class="sl-hint mono">${esc(c.hint)}</span>` : "")
+      + (c.term ? `<span class="sl-tag" title="Ouvre un écran dans le terminal : orch view l'affiche avec des touches pour y répondre">⌨ terminal</span>` : "")
+      + (c.ends ? `<span class="sl-tag warn" title="Met fin à la conversation ou à la session en cours de l'agent">⚠ fin de session</span>` : "")
+      + `<span class="sl-desc">${alias ? `(alias /${esc(alias)}) ` : ""}${esc(c.desc || "")}</span></div>`;
+  }).join("") + `<div class="sl-note"><kbd>↑</kbd> <kbd>↓</kbd> choisir · <kbd>Tab</kbd> ou <kbd>Entrée</kbd> compléter · <kbd>Échap</kbd> fermer · <kbd>Ctrl</kbd>+<kbd>Entrée</kbd> envoyer${d.partial ? " · liste partielle : Claude Code n'a pas répondu, commandes intégrées seulement" : ""}</div>`;
+  el.hidden = false;
+  const cur = el.querySelector(".sl-item.sel"); if (cur) cur.scrollIntoView({ block: "nearest" });
+  if (Date.now() - slash.at > 60000) loadCommands();
+}
+function slashPick(i) {
+  const c = slash.items[i], t = $("#text"); if (!c) return;
+  const rest = t.value.replace(/^\S*/, "");
+  t.value = "/" + c.name + (rest || " ");
+  const at = c.name.length + 2;
+  t.setSelectionRange(at, at);
+  slashUpdate();
+}
+$("#text").addEventListener("keydown", e => {
+  if ($("#slash").hidden || !slash.items.length || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    e.preventDefault();
+    const n = slash.items.length; slash.i = (slash.i + (e.key === "ArrowDown" ? 1 : n - 1)) % n; slashUpdate();
+  } else if ((e.key === "Tab" || e.key === "Enter") && !e.shiftKey) { e.preventDefault(); slashPick(slash.i); }
+  else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); slash.dismissed = $("#text").value; slashUpdate(); }
+});
+for (const ev of ["input", "keyup", "click", "focus"]) $("#text").addEventListener(ev, e => {
+  if (ev === "keyup" && /^(Arrow(Up|Down)|Tab|Enter|Escape)$/.test(e.key)) return;
+  if (ev === "focus") loadCommands();
+  slashUpdate();
+});
+$("#text").addEventListener("blur", () => { $("#slash").hidden = true; });
+$("#slash").addEventListener("mousedown", e => {
+  e.preventDefault();                                   // garde le curseur dans la zone de réponse
+  const it = e.target.closest(".sl-item"); if (it) slashPick(+it.dataset.i);
+});
+$("#ubClose").addEventListener("click", () => { state.term = null; if (state.agent) renderBadges(state.agent); });
+
+// ---------- liens d'artefact ----------
+// claude.ai refuse l'affichage en iframe. Le serveur ouvre donc le lien comme une autre
+// application : le navigateur peut le ranger dans une fenêtre à part (Little Zen avec une
+// règle Space Routing, par exemple). Clic avec modificateur ou échec : comportement normal.
+const ARTIFACT = /^https:\/\/claude\.ai\/(?:[\w-]+\/)*artifact\/[\w-]+\/?(?:[?#].*)?$/;
+$("#body").addEventListener("click", async e => {
+  const a = e.target.closest("a[href]");
+  if (!a || !ARTIFACT.test(a.href) || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  const st = $("#status");
+  try {
+    const r = await api("/api/open", { url: a.href });
+    if (!r.ok) throw new Error(r.message || "ouverture refusée");
+    st.className = "grow ok"; st.textContent = "Artefact ouvert dans le navigateur";
+  } catch (err) {
+    st.className = "grow err"; st.textContent = `Ouverture externe impossible (${err.message}) : nouvel onglet`;
+    window.open(a.href, "_blank", "noopener,noreferrer");
+  }
+});
 
 // ---------- nouvel agent ----------
 function openSpawn() { $("#spawnStatus").textContent = ""; $("#spawn").showModal(); $("#spawnName").focus(); }
@@ -744,10 +901,11 @@ $("#spawnForm").addEventListener("submit", async e => {
   $("#spawnGo").disabled = false;
 });
 
-// ---------- dictée (Ctrl+<) ----------
+// ---------- dictée (Ctrl+D) ----------
 // La dictée est celle de Claude Code (/voice) dans l'onglet Herdr de l'agent : le serveur y maintient la
 // barre d'espace, on recopie ici le texte qui s'y écrit, puis le serveur le retire du prompt de l'onglet.
-// Appui maintenu : on parle tant qu'on tient. Appui bref : la dictée reste ouverte jusqu'au prochain Ctrl+<.
+// Appui maintenu : on parle tant qu'on tient. Appui bref : la dictée reste ouverte jusqu'au prochain Ctrl+D.
+// Ctrl+D ne part jamais vers le terminal (ce serait une fin de fichier) : le serveur n'y envoie qu'espace et retour arrière.
 const dict = { on: false, busy: false, held: false, t0: 0, timer: 0, el: null, st: null, base: "", pre: "", post: "", p: "", a: "" };
 function dictStatus(cls, msg) { if (dict.st) { dict.st.className = (dict.base + " " + cls).trim(); dict.st.textContent = msg; } }
 function dictShow(text) {
@@ -784,7 +942,7 @@ async function dictPoll() {
     if (!dict.on || dict.busy) return;
     if (!r.on) { dictEnd(); dictShow(r.text || ""); dictStatus("", r.stopped ? "Dictée arrêtée : " + r.stopped : ""); return; }
     dictShow(r.text || "");
-    dictStatus(r.listening ? "err" : "", r.listening ? "● À l'écoute… relâche (ou Ctrl+<) pour terminer, Échap pour annuler" : "● Dictée : démarrage…");
+    dictStatus(r.listening ? "err" : "", r.listening ? "● À l'écoute… relâche (ou Ctrl+D) pour terminer, Échap pour annuler" : "● Dictée : démarrage…");
   } catch (err) { dictEnd(); dictShow(""); dictStatus("err", "Dictée : " + err.message); }
 }
 async function dictStop(cancel = false) {
@@ -798,22 +956,27 @@ async function dictStop(cancel = false) {
   } catch (err) { dictShow(""); dictStatus("err", "Dictée : " + err.message); }
   dictEnd(); dict.busy = false;
 }
-const isDictKey = e => e.code === "IntlBackslash" || e.key === "<" || e.key === ">";
+const isDictKey = e => e.code === "KeyD" || (e.key || "").toLowerCase() === "d";
 document.addEventListener("keydown", e => {
-  // Touche physique « < » d'un clavier AZERTY (à gauche du W) ; e.key couvre les dispositions où le code diffère.
-  if (e.ctrlKey && !e.altKey && !e.metaKey && isDictKey(e)) {
+  // Capté partout dans la page, champ de saisie ou non, et toujours neutralisé : Ctrl+D est
+  // « marquer la page » dans Firefox, Zen et Chrome.
+  if (e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && isDictKey(e)) {
     e.preventDefault(); e.stopPropagation();
     if (e.repeat) return;
+    dict.down = true;
     if (dict.on) dictStop(); else dictStart();
+  } else if (dict.down && e.repeat && isDictKey(e)) {   // Ctrl relâché avant D : pas de « ddd » dans le champ
+    e.preventDefault(); e.stopPropagation();
   } else if (e.key === "Escape" && (dict.on || dict.busy)) { e.preventDefault(); e.stopPropagation(); dictStop(true); }
 }, true);
 document.addEventListener("keyup", e => {
+  if (isDictKey(e)) dict.down = false;
   if (!(isDictKey(e) || e.key === "Control") || !dict.held) return;
   dict.held = false;
   if (Date.now() - dict.t0 < 500) return;              // appui bref : la dictée reste ouverte
   if (dict.busy && !dict.on) dict.release = true; else dictStop();
 }, true);
-window.addEventListener("blur", () => { if (dict.on) dictStop(); });
+window.addEventListener("blur", () => { dict.down = false; if (dict.on) dictStop(); });
 
 // ---------- clavier ----------
 document.addEventListener("keydown", e => {

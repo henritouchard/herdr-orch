@@ -1,0 +1,85 @@
+# Commandes slash de Claude Code, d'après https://code.claude.com/docs/en/commands.md (relevé du 2026-12-10, Claude Code 2.1.337).
+# Sert à orch view (/api/commands) : descriptions, et commandes réservées au terminal que « claude -p » ne liste pas.
+# Colonnes séparées par des tabulations : nom, marques, arguments, description, alias (séparés par des virgules).
+# Marques : b = intégrée, proposée même si « claude -p » ne la liste pas ; t = ouvre un écran à suivre dans le terminal ;
+#           x = met fin à la conversation ou à la session en cours ; - = aucune (description seule, si la commande est listée).
+add-dir	b	<chemin>	Ajoute un répertoire de travail
+advisor	bt	[modèle|off]	Active ou coupe le conseiller (second modèle consulté)
+agents	b		Rappelle comment créer ou gérer des sous-agents
+autocompact	bt	[auto|<tokens>]	Règle la fenêtre de compactage automatique
+background	bx	[demande]	Détache la session pour qu'elle tourne en arrière-plan	bg
+branch	b	[nom]	Crée une branche de la conversation à ce point
+btw	bt	[question]	Question en aparté, sans l'ajouter à la conversation
+clear	bx	[nom]	Nouvelle conversation, contexte vide	reset,new
+color	b	[couleur|default]	Couleur de la barre de saisie pour cette session
+compact	b	[consignes]	Libère du contexte en résumant la conversation
+config	bt	[clé=valeur ...]	Ouvre les réglages	settings
+context	b	[all]	Montre l'occupation du contexte
+copy	bt	[N]	Copie la dernière réponse dans le presse-papiers
+diff	bt		Passe en revue les modifications de l'arbre de travail
+effort	b	[niveau|auto|status]	Règle le niveau d'effort
+exit	bx		Quitte Claude Code (ferme l'agent)	quit
+export	bt	[fichier]	Exporte la conversation en texte
+fast	b	[on|off]	Active ou coupe le mode rapide
+focus	b		Bascule la vue focus
+fork	b	[demande]	Copie la conversation dans une nouvelle session en arrière-plan
+goal	b	[condition|clear]	Fixe un but : Claude continue jusqu'à ce qu'il soit atteint
+help	bt		Aide et commandes disponibles
+hooks	bt		Affiche la configuration des hooks
+ide	bt		Intégrations IDE et leur état
+init	b		Initialise le projet avec un CLAUDE.md
+insights	b		Rapport HTML sur tes sessions récentes
+keybindings	bt		Ouvre le fichier des raccourcis clavier
+list-agents	b		Liste les sous-agents et sessions joignables	peers
+login	bt		Connexion au compte Anthropic
+logout	bx		Déconnexion du compte Anthropic
+mcp	bt	[reconnect|enable|disable <serveur>]	Gère les serveurs MCP
+memory	bt		Édite les CLAUDE.md et la mémoire automatique
+model	bt	[modèle]	Change de modèle (sans argument : sélecteur dans le terminal)
+output-style	bt	[style]	Liste les styles de sortie ou en change
+permissions	bt		Règles d'autorisation des outils	allowed-tools
+plan	b	[description]	Passe en mode plan
+plugin	bt	[sous-commande]	Gère les plugins
+recap	b		Résumé d'une ligne de la session
+release-notes	bt		Notes de version
+reload-plugins	b	[--force]	Recharge les plugins actifs
+reload-skills	b		Relit les dossiers de skills et de commandes
+rename	b	[nom]	Renomme la session
+resume	btx	[session]	Reprend une autre conversation (sélecteur dans le terminal)	continue
+rewind	btx		Revient à un point antérieur de la conversation ou du code	checkpoint,undo
+sandbox	bt		Bascule le mode bac à sable
+security-review	b		Analyse de sécurité des changements de la branche
+skills	bt		Liste les skills disponibles
+status	bt		Ouvre les réglages sur l'onglet État
+statusline	b		Configure la ligne d'état
+tasks	bt		Travaux en arrière-plan de la session	bashes
+theme	bt		Change le thème de couleurs
+usage	bt		Coût de la session, limites du forfait, statistiques	cost,stats
+voice	b	[hold|tap|off]	Active ou coupe la dictée vocale
+workflows	bt		Vue de progression des workflows
+auto-mode-setup	-		Prépare les entrées autoMode.environment du projet
+batch	-	<consigne>	Orchestre un changement à grande échelle en parallèle
+claude-api	-	[sous-commande]	Charge la référence de l'API Claude
+claude-approvals	-		Édite ou explique une politique Claude Approvals
+code-review	-	[niveau] [--fix] [pr|branche|chemin]	Revue du diff courant, d'une PR, d'une branche ou d'un chemin	review
+dataviz	-	[demande]	Conseils de conception de graphiques
+debug	-	[description]	Active les journaux de débogage et aide au diagnostic
+deep-research	-	<question>	Recherche web croisée et rapport sourcé
+design	-	[brief]	Maquettes d'interface, parcours, pages, affiches
+design-sync	-	[indice]	Publie le design system React du dépôt sur claude.ai
+doctor	-		Vérifie l'installation	checkup
+fewer-permission-prompts	-		Propose une liste d'autorisations d'après tes transcripts
+import	-	[codex|gemini|cursor]	Importe la configuration d'un autre outil
+loop	-	[intervalle] [demande]	Répète une demande tant que la session reste ouverte	proactive
+plugin-authoring	-		Charge la référence pour écrire un mod
+run	-		Lance et pilote l'application du projet
+run-skill-generator	-		Apprend à /run et /verify à lancer ton application
+schedule	-	[description]	Tâches planifiées dans le cloud	routines
+simplify	-	[cible]	Relit le code modifié et applique les simplifications
+skill-doctor	-		Coût en contexte et usage de chaque skill
+team-onboarding	-		Guide d'accueil d'équipe d'après ton historique
+ultrareview	-	[PR|branche]	Revue approfondie multi-agents dans le cloud
+update-config	-	[demande]	Modifie settings.json d'après ta description
+usage-credits	-		Configure les crédits d'usage
+verify	-		Vérifie qu'un changement fait ce qu'il doit en lançant l'application
+workflow-authoring	-		Charge la référence d'écriture de workflows

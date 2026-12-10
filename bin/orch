@@ -416,6 +416,31 @@ cmd_new_session() { # new <name> [texte] : même agent, contexte vierge
   echo "nouvelle session pour '$name'"
 }
 
+# Affiche un fichier de session sans les balises <pasted_content id="..."> dont Claude Code entoure
+# tout texte reçu comme collage (donc tout envoi d'orch). Seules partent, dans un prompt, une ligne
+# ouvrante et la ligne fermante de même identifiant, hors bloc de code. Le fichier reste tel quel.
+# Même règle que strip_paste_tags dans view/server.py.
+show_session() { # <fichier> [première ligne]
+  tail -n +"${2:-1}" "$1" | awk '
+    { L[NR] = $0 }
+    END {
+      for (i = 1; i <= NR; i++) {
+        l = L[i]
+        if (l ~ /^### Prompt/) { inp = 1; fence = 0; split("", open) }
+        else if (l ~ /^### Réponse/) inp = 0
+        if (!inp) continue
+        if (l ~ /^[ \t]*```/) fence = !fence
+        if (fence) continue
+        if (l ~ /^<pasted_content id="[A-Za-z0-9_-]+">$/) { id = substr(l, 21, length(l) - 22); if (!(id in open)) open[id] = i }
+        else if (l ~ /^<\/pasted_content id="[A-Za-z0-9_-]+">$/) {
+          id = substr(l, 22, length(l) - 23)
+          if (id in open) { drop[open[id]] = 1; drop[i] = 1; delete open[id] }
+        }
+      }
+      for (i = 1; i <= NR; i++) if (!(i in drop)) print L[i]
+    }'
+}
+
 cmd_recap() { # recap <name> [--full]
   local name="$1" dir; dir="$(agent_dir "$1")"; exists "$name" || die "agent inconnu : $name"
   cat "$dir/summary.md"
@@ -423,11 +448,11 @@ cmd_recap() { # recap <name> [--full]
   [ -n "$last" ] || return 0
   echo
   if [ "${2:-}" = --full ]; then
-    for f in "$dir/sessions"/*.md; do cat "$f"; echo; done
+    for f in "$dir/sessions"/*.md; do show_session "$f"; echo; done
   else
     echo "--- dernier échange ($(basename "$last")) ---"
     local start; start="$(grep -n '^### Prompt' "$last" | tail -1 | cut -d: -f1)"
-    tail -n +"${start:-1}" "$last"
+    show_session "$last" "${start:-1}"
   fi
 }
 

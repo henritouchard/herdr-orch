@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -25,6 +26,7 @@ AGENT_RE = re.compile(r"^[a-z][a-z0-9_-]{0,18}$")
 COORD = "coord"
 KEYS_OK = {"up", "down", "left", "right", "enter", "esc", "tab", "space", "backspace", "y", "n", *map(str, range(10))}
 MAX_TEXT = 100_000
+ARTIFACT_PATH_RE = re.compile(r"^/(?:[\w-]+/)*artifact/[\w-]+/?$")
 
 
 class ApiError(Exception):
@@ -282,6 +284,36 @@ def list_agents(home, proj, live):
     return out + others
 
 
+PASTE_OPEN_RE = re.compile(r'^<pasted_content id="([\w-]+)">$')
+PASTE_CLOSE_RE = re.compile(r'^</pasted_content id="([\w-]+)">$')
+
+
+def strip_paste_tags(text):
+    """Retire les balises dont Claude Code entoure un texte reçu comme collage (tout envoi d'orch).
+
+    Seules partent une ligne ouvrante et la ligne fermante de même identifiant, chacune seule sur
+    sa ligne et hors bloc de code : une balise citée dans une phrase, indentée ou sans sa paire reste.
+    Affichage seulement, le fichier de session garde le texte reçu par l'agent.
+    """
+    if "<pasted_content id=" not in text:
+        return text
+    lines = text.split("\n")
+    opened, drop, fence = {}, set(), False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            fence = not fence
+        if fence:
+            continue
+        m = PASTE_OPEN_RE.match(line)
+        if m:
+            opened.setdefault(m.group(1), []).append(i)
+            continue
+        m = PASTE_CLOSE_RE.match(line)
+        if m and opened.get(m.group(1)):
+            drop.update((opened[m.group(1)].pop(), i))
+    return "\n".join(l for i, l in enumerate(lines) if i not in drop).strip("\n")
+
+
 def parse_session(text):
     """Découpe un fichier de session en en-tête + entrées Prompt / Réponse."""
     head, entries, cur = [], [], None
@@ -299,6 +331,8 @@ def parse_session(text):
         entries.append(cur)
     for e in entries:
         e["text"] = "\n".join(e.pop("lines")).strip("\n")
+        if e["role"] == "user":
+            e["text"] = strip_paste_tags(e["text"])
     title = next((l[2:].strip() for l in head if l.startswith("# ")), "")
     info = {}
     for l in head:
@@ -583,6 +617,120 @@ def git_state(cwd):
     return out
 
 
+# --- commandes slash ------------------------------------------------------------------
+# Liste proposée par l'autocomplétion de la zone de réponse. Backend claude seulement : la liste vient
+# de Claude Code lui-même, lancé dans le répertoire de l'agent (« claude -p /context » : aucun tour de
+# modèle, et son message system/init porte slash_commands, les skills et les plugins de ce répertoire).
+# S'y ajoutent les commandes intégrées réservées au terminal, que -p ne liste pas (claude-commands.tsv,
+# relevé de la documentation). Les autres backends n'ont pas de liste fiable : pas de menu.
+
+CMD_TTL = 300             # secondes de validité d'une liste, par répertoire
+CMD_CACHE = {}            # cwd -> (heure, réponse)
+CMD_LOCK = threading.Lock()
+CMD_HIDDEN = {"heapdump", "workflow-launch-exec", "extra-usage", "design-consent", "design-revoke"}
+
+
+def claude_static_commands():
+    """{nom: (marques, arguments, description, alias)} depuis claude-commands.tsv."""
+    out = {}
+    for line in read(HERE / "claude-commands.tsv").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        f = (line.split("\t") + ["", "", "", ""])[:5]
+        out[f[0]] = (f[1].replace("-", ""), f[2], f[3], [a for a in f[4].split(",") if a])
+    return out
+
+
+def claude_init(cwd):
+    """Message system/init d'une session Claude Code sans tour de modèle dans cwd, ou None."""
+    exe = shutil.which("claude")
+    if not exe:
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in ("ORCH_AGENT", "ORCH_HOME")}  # hors journal orch
+    try:
+        r = subprocess.run([exe, "-p", "/context", "--output-format", "stream-json", "--verbose",
+                            "--no-session-persistence"], capture_output=True, text=True, timeout=45,
+                           cwd=cwd, env=env, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in r.stdout.splitlines():
+        if '"subtype":"init"' in line:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            if o.get("type") == "system" and isinstance(o.get("slash_commands"), list):
+                return o
+    return None
+
+
+def frontmatter(path):
+    """(description, argument-hint) d'un SKILL.md ou d'un fichier de commande ; description à défaut : première ligne."""
+    text = read(path)
+    if not text:
+        return None
+    fm, body = {}, text
+    if text.startswith("---"):
+        head, sep, rest = text[3:].partition("\n---")
+        if sep:
+            body, key = rest, None
+            for l in head.splitlines():
+                m = re.match(r"^([A-Za-z_-]+):\s*(.*)$", l)
+                if m:
+                    key, val = m.group(1), m.group(2).strip()
+                    fm[key] = "" if val in ("|", ">", "|-", ">-") else val.strip("\"'")
+                elif key and l.startswith((" ", "\t")):
+                    fm[key] = (fm[key] + " " + l.strip()).strip()
+    desc = fm.get("description") or next((l.strip().lstrip("# ") for l in body.splitlines() if l.strip() and l.strip() != "---"), "")
+    return desc, fm.get("argument-hint", "")
+
+
+def command_file(name, cwd, plugins):
+    """Fichier qui définit une commande ou un skill personnalisé (projet, utilisateur, plugin), s'il existe."""
+    home = Path.home() / ".claude"
+    if ":" in name:
+        plug, _, rest = name.partition(":")
+        base = plugins.get(plug)
+        cands = [base / "skills" / rest / "SKILL.md", base / "commands" / (rest.replace(":", "/") + ".md")] if base else []
+        sub = name.replace(":", "/") + ".md"                      # sous-dossier de commands/ : a:b -> a/b.md
+        cands += [Path(cwd) / ".claude" / "commands" / sub, home / "commands" / sub]
+        cands += list((home / "skills" / "synced").glob(f"*/{rest}/SKILL.md"))
+    else:
+        cands = [Path(cwd) / ".claude" / "skills" / name / "SKILL.md", home / "skills" / name / "SKILL.md",
+                 Path(cwd) / ".claude" / "commands" / f"{name}.md", home / "commands" / f"{name}.md"]
+    return next((c for c in cands if c.is_file()), None)
+
+
+def claude_commands(cwd):
+    static = claude_static_commands()
+    init = claude_init(cwd)
+    listed = [n for n in (init or {}).get("slash_commands", []) if isinstance(n, str)]
+    term = set((init or {}).get("terminal_slash_commands") or [])
+    plugins = {}
+    for pl in (init or {}).get("plugins") or []:
+        if isinstance(pl, dict) and isinstance(pl.get("path"), str) and os.path.isabs(pl["path"]):
+            plugins[pl.get("name")] = Path(pl["path"])
+    names = list(dict.fromkeys(listed + [n for n, v in static.items() if "b" in v[0]]))
+    out = []
+    for n in names:
+        if n.startswith("_") or n in CMD_HIDDEN or not re.match(r"^[\w:.-]+$", n):
+            continue
+        flags, hint, desc, aliases = static.get(n, ("", "", "", []))
+        kind = "builtin" if "b" in flags else "skill"
+        if n not in static:
+            f = command_file(n, cwd, plugins)
+            if f:
+                desc, hint = frontmatter(f) or ("", "")
+        desc = " ".join(desc.split())
+        if len(desc) > 140:
+            desc = desc[:139].rstrip() + "…"
+        out.append({"name": n, "desc": desc, "hint": hint[:60], "kind": kind, "aliases": aliases,
+                    "term": "t" in flags or n in term, "ends": "x" in flags})
+    out.sort(key=lambda c: c["name"])
+    # partial : Claude Code n'a pas répondu, seules les commandes intégrées sont connues.
+    return {"supported": True, "partial": init is None, "cwd": cwd, "commands": out}
+
+
 # --- actions via la CLI orch ---------------------------------------------------------
 
 def run_orch(root, home, args, stdin=None, project=None, timeout=180):
@@ -610,6 +758,34 @@ def run_orch(root, home, args, stdin=None, project=None, timeout=180):
         return {"ok": False, "code": code, "message": out}
     blocked = "attend une réponse au démarrage" in out or "gardée en attente" in out
     return {"ok": True, "blocked": blocked, "message": out}
+
+
+def open_artifact(url):
+    """Ouvre un lien d'artefact Claude comme le ferait une autre application.
+
+    Le navigateur le reçoit comme lien externe : il peut alors le ranger où l'humain l'a
+    décidé (fenêtre à part, Little Zen via Space Routing...), ce qu'un clic dans la page
+    ne permet pas. Seuls les liens d'artefact claude.ai sont acceptés.
+    """
+    if not isinstance(url, str) or len(url) > 500:
+        raise ApiError(400, "lien invalide")
+    try:
+        u = urlparse(url)
+        ok = (u.scheme == "https" and u.netloc == "claude.ai" and not u.params
+              and ARTIFACT_PATH_RE.match(u.path) is not None)
+    except ValueError:
+        ok = False
+    if not ok or any(ord(c) <= 32 or ord(c) == 127 for c in url):
+        raise ApiError(400, "seuls les liens d'artefact claude.ai s'ouvrent ainsi")
+    opener = shutil.which("xdg-open") or shutil.which("open")
+    if not opener:
+        return {"ok": False, "message": "xdg-open introuvable"}
+    try:
+        r = subprocess.run([opener, url], capture_output=True, text=True, timeout=15,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"ok": False, "message": str(e)}
+    return {"ok": r.returncode == 0, "message": (r.stdout + r.stderr).strip()}
 
 
 # --- HTTP ------------------------------------------------------------------------------
@@ -672,6 +848,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, dict_state(q.get("p"), q.get("a")))
             if u.path == "/api/statline":
                 return self.send_json(200, self.api_statline(q.get("p"), q.get("a")))
+            if u.path == "/api/commands":
+                return self.send_json(200, self.api_commands(q.get("p"), q.get("a")))
             if u.path == "/api/activity":
                 return self.send_json(200, self.api_activity(q.get("p"), q.get("a"), q.get("sig")))
             return self.send_json(404, {"error": "introuvable"})
@@ -694,6 +872,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(data, dict):
                 raise ApiError(400, "JSON invalide")
             path = urlparse(self.path).path
+            if path == "/api/open":
+                return self.send_json(200, open_artifact(data.get("url")))
             p = data.get("p")
             root, home = project_home(p)
             if path == "/api/send":
@@ -815,6 +995,21 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(cwd, str) or not os.path.isabs(cwd):
             cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) and meta.get("cwd") else str(root)
         return {"ctx": ctx, "git": git_state(cwd)}
+
+    def api_commands(self, p, a):
+        """Commandes slash de l'agent, pour l'autocomplétion (backend claude ; sinon supported: false)."""
+        root, home = project_home(p)
+        meta = read_json(agent_dir(home, a) / "meta.json")
+        if meta.get("backend") != "claude":
+            return {"supported": False, "commands": []}
+        cwd = meta.get("cwd") if isinstance(meta.get("cwd"), str) and os.path.isdir(meta.get("cwd") or "") else str(root)
+        with CMD_LOCK:                       # une seule session Claude Code à la fois
+            hit = CMD_CACHE.get(cwd)
+            if not hit or time.time() - hit[0] > CMD_TTL:
+                res = claude_commands(cwd)
+                hit = (time.time() if not res["partial"] else time.time() - CMD_TTL + 30, res)
+                CMD_CACHE[cwd] = hit
+        return hit[1]
 
     def api_activity(self, p, a, sig=None):
         """Activité du tour en cours : transcript structuré (claude), sinon écran de l'onglet."""
