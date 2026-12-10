@@ -14,7 +14,7 @@
 #   topics.md                     index global des sujets, par agent, avec lien vers la session
 #   coord/                        le coordinateur, journalisé comme un agent
 #   agents/<nom>/AGENTS.md        consignes de l'agent (format neutre)
-#   agents/<nom>/meta.json        backend, session courante, onglet, statut
+#   agents/<nom>/meta.json        backend, session courante, onglet, statut, titre (4 mots max), résumé
 #   agents/<nom>/prompt.md        demande initiale
 #   agents/<nom>/summary.md       But / Sujets / Fait / En cours, tenu par l'agent
 #   agents/<nom>/sessions/*.md    un fichier par session : prompts + réponses
@@ -68,6 +68,23 @@ valid_name() {
   [ "$1" != "$COORD" ] || die "'$COORD' est réservé au coordinateur"
 }
 
+# Titre lisible d'un agent : 4 mots maximum, une ligne. Refus net, jamais de troncature.
+TITLE_WORDS=4; TITLE_CHARS=60; SUMMARY_CHARS=400
+check_title() { # <titre> → TITLE normalisé (espaces réduits) ; vide accepté (= pas de titre)
+  local w=()
+  [[ "$1" != *$'\n'* ]] || die "titre refusé : une seule ligne"
+  read -ra w <<<"$1" || true
+  [ ${#w[@]} -le $TITLE_WORDS ] || die "titre refusé : ${#w[@]} mots, $TITLE_WORDS maximum (« $1 »). Raccourcis-le et mets le détail dans --summary."
+  TITLE="${w[*]}"
+  [ ${#TITLE} -le $TITLE_CHARS ] || die "titre refusé : ${#TITLE} caractères, $TITLE_CHARS maximum"
+}
+check_summary() { # <résumé> → SUMMARY sur une ligne
+  SUMMARY="$(tr '\n' ' ' <<<"$1" | sed -e 's/  */ /g' -e 's/^ //' -e 's/ $//')"
+  [ ${#SUMMARY} -le $SUMMARY_CHARS ] || die "résumé refusé : ${#SUMMARY} caractères, $SUMMARY_CHARS maximum (une à trois phrases)"
+}
+# Libellé de l'onglet Herdr : le titre s'il existe, sinon le nom. L'adressage reste « <projet>-<nom> ».
+tab_label() { local t; t="$(mget "$1" .title)"; echo "${t:-$1}"; }
+
 agent_dir() { if [ "$1" = "$COORD" ]; then echo "$ORCH_HOME/$COORD"; else echo "$AGENTS/$1"; fi; }
 meta() { echo "$(agent_dir "$1")/meta.json"; }
 exists() { [ -f "$(meta "$1")" ]; }
@@ -108,15 +125,18 @@ cmd_index() { # régénère index.md et topics.md (aucun appel LLM)
   {
     echo "# Agents"
     echo
-    echo "| agent | backend | statut | maj | sessions | but |"
-    echo "|---|---|---|---|---|---|"
+    echo "| agent | titre | backend | statut | maj | sessions | but |"
+    echo "|---|---|---|---|---|---|---|"
     for m in "$AGENTS"/*/meta.json; do
       [ -e "$m" ] || continue
       local n ns; n="$(jq -r .name "$m")"
       ns="$(ls "$AGENTS/$n/sessions" 2>/dev/null | wc -l | tr -d ' ')"
-      jq -r --arg ns "$ns" '"| \(.name) | \(.backend) | \(.status) | \(.updated) | \($ns) | \(.goal|gsub("\n";" ")|.[0:90]) |"' "$m"
+      # Sans titre : « — » (le nom fait foi). Avec résumé : il remplace le début tronqué de la demande.
+      jq -r --arg ns "$ns" 'def cell: gsub("\n";" ") | gsub("\\|";"/");
+        "| \(.name) | \((.title // "") | if . == "" then "—" else cell end) | \(.backend) | \(.status) | \(.updated) | \($ns) | \(if (.summary // "") != "" then .summary | cell else (.goal // "") | cell | .[0:90] end) |"' "$m"
     done
     echo
+    echo "Les commandes prennent le nom de la colonne « agent » (orch send <agent>), pas le titre."
     echo "Détails : agents/<nom>/summary.md, puis agents/<nom>/sessions/*.md si besoin. Sujets : topics.md"
   } >"$tmp"
   mv "$tmp" "$ORCH_HOME/index.md"
@@ -153,11 +173,12 @@ render() { # render <template> <name> <dir>
     awk -v ctx="$ctx" '$0 == "{{CONTEXT_FILES}}" {print ctx; next} {print}'
 }
 
-init_agent() { # <name> <cwd> <goal> <backend>
+init_agent() { # <name> <cwd> <goal> <backend> [titre] [résumé]
   local name="$1" dir; dir="$(agent_dir "$1")"
   mkdir -p "$dir/sessions"
-  jq -n --arg n "$name" --arg c "$2" --arg g "$3" --arg b "$4" --arg t "$(now)" \
-    '{name:$n, backend:$b, cwd:$c, goal:$g, status:"starting", session_id:null, sessions:[], created:$t, updated:$t}' >"$dir/meta.json"
+  jq -n --arg n "$name" --arg c "$2" --arg g "$3" --arg b "$4" --arg t "$(now)" --arg ti "${5:-}" --arg su "${6:-}" \
+    '{name:$n, backend:$b, cwd:$c, goal:$g, status:"starting", session_id:null, sessions:[], created:$t, updated:$t}
+     + (if $ti != "" then {title:$ti} else {} end) + (if $su != "" then {summary:$su} else {} end)' >"$dir/meta.json"
   [ -f "$dir/summary.md" ] || printf '# %s\n\n## But\n\n%s\n\n## Sujets\n\n## Fait\n\n## En cours / questions\n' "$name" "$3" >"$dir/summary.md"
 }
 
@@ -200,7 +221,7 @@ open_tab() { # <name> <cwd> <focus:0|1> <new|resume> [session-id]
     res="$(herdr workspace create --cwd "$cwd" --label "$PROJ" --focus --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")"
     ws="$(jq -r '.result.workspace.workspace_id // empty' <<<"$res")"
   else
-    local args=(tab create --cwd "$cwd" --label "$name" --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")
+    local args=(tab create --cwd "$cwd" --label "$(tab_label "$name")" --env "ORCH_AGENT=$name" --env "ORCH_HOME=$ORCH_HOME")
     if [ "$focus" = 1 ]; then args+=(--focus); else args+=(--no-focus); fi
     [ -n "$ws" ] && args+=(--workspace "$ws")
     res="$(herdr "${args[@]}")"
@@ -300,29 +321,32 @@ cmd_up() { # up [projet] [--resume] [--backend B] [--new-ws] : coordinateur du p
   echo "coordinateur de '$PROJ' ($(mget "$COORD" .backend)) ouvert"
 }
 
-cmd_spawn() { # spawn <name> [--cwd DIR] [--backend B] <prompt...|->
+cmd_spawn() { # spawn <name> [--title T] [--summary S] [--cwd DIR] [--backend B] <prompt...|->
   local name="${1:-}"; shift || true
-  [ -n "$name" ] || die "usage : orch spawn <nom> [--cwd DIR] [--backend B] <demande | ->"
+  [ -n "$name" ] || die "usage : orch spawn <nom> [--title \"4 mots max\"] [--summary \"1 à 3 phrases\"] [--cwd DIR] [--backend B] <demande | ->"
   valid_name "$name"
-  local cwd="$PROJ_ROOT" backend="$ORCH_BACKEND"
+  local cwd="$PROJ_ROOT" backend="$ORCH_BACKEND" TITLE="" SUMMARY=""
   while [ $# -gt 0 ]; do case "$1" in
     --cwd) cwd="$(cd "$2" && pwd)"; shift 2 ;;
     --backend) backend="$2"; shift 2 ;;
+    --title) check_title "${2-}"; shift 2 ;;
+    --summary) check_summary "${2-}"; shift 2 ;;
     *) break ;;
   esac; done
   local prompt; prompt="$(read_text "$@")"
   [ -n "$prompt" ] || die "demande vide"
   exists "$name" && die "l'agent '$name' existe déjà (orch send / orch reopen)"
+  [ -n "$TITLE" ] || echo "orch: '$name' lancé sans titre, il sera affiché sous son nom. Ajoute-en un : orch title $name \"4 mots max\"" >&2
 
-  init_agent "$name" "$cwd" "$prompt" "$backend"
-  printf '# %s\n\nCréé : %s\nBackend : %s\ncwd : %s\n\n## Demande\n\n%s\n' \
-    "$name" "$(now)" "$backend" "$cwd" "$prompt" >"$(agent_dir "$name")/prompt.md"
+  init_agent "$name" "$cwd" "$prompt" "$backend" "$TITLE" "$SUMMARY"
+  printf '# %s\n\nCréé : %s\nBackend : %s\ncwd : %s\n%s%s\n## Demande\n\n%s\n' \
+    "$name" "$(now)" "$backend" "$cwd" "${TITLE:+Titre : $TITLE$'\n'}" "${SUMMARY:+Résumé : $SUMMARY$'\n'}" "$prompt" >"$(agent_dir "$name")/prompt.md"
   cmd_index
   load_backend "$backend"
   if [ "$BACKEND_SETS_ID" = 1 ]; then open_tab "$name" "$cwd" 0 new "$(uuid)"; else open_tab "$name" "$cwd" 0 new; fi
   send_prompt "$name" "$prompt" 1
   [ "$ORCH_BLOCKED" = 1 ] && return
-  echo "agent '$name' ($backend) lancé dans un onglet Herdr. Y aller : orch focus $name"
+  echo "agent '$name'${TITLE:+ « $TITLE »} ($backend) lancé dans un onglet Herdr. Y aller : orch focus $name"
 }
 
 cmd_send() { # send <name> <texte...|->
@@ -417,7 +441,7 @@ cmd_status() {
       case "$(jq -r .status "$m"):$s" in blocked:idle|blocked:working|starting:idle|starting:working)
         meta_set "$n" '.status=$s' --arg s "$s" ;; esac
     fi
-    printf '%-20s %-8s %-10s %s\n' "$n" "$(jq -r .backend "$m")" "$s" "$(jq -r .status "$m")"
+    printf '%-20s %-8s %-10s %-10s %s\n' "$n" "$(jq -r .backend "$m")" "$s" "$(jq -r .status "$m")" "$(jq -r '.title // ""' "$m")"
   done
   cmd_index
 }
@@ -520,6 +544,33 @@ cmd_keys() { # keys <nom> [--text T] [touche...]
   echo "touches envoyées à '$name'"
 }
 
+# Titre et résumé d'un agent existant. Le nom (adressage) ne change jamais.
+cmd_title() { # title <nom> [titre] [--summary S] ; sans argument : affiche. "" efface.
+  local name="${1:-}"; shift || true
+  [ -n "$name" ] || die "usage : orch title <nom> [\"4 mots max\"] [--summary \"1 à 3 phrases\"]   (\"\" efface)"
+  exists "$name" || die "agent inconnu : $name"
+  local TITLE="" SUMMARY="" set_t=0 set_s=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --summary) check_summary "${2-}"; set_s=1; shift 2 ;;
+    --title) check_title "${2-}"; set_t=1; shift 2 ;;
+    -*) die "option inconnue : $1" ;;
+    *) [ "$set_t" = 0 ] || die "un seul titre, entre guillemets : orch title $name \"4 mots max\""
+       check_title "$1"; set_t=1; shift ;;
+  esac; done
+  if [ "$set_t" = 1 ]; then
+    meta_set "$name" 'if $v == "" then del(.title) else .title=$v end' --arg v "$TITLE"
+    # L'onglet Herdr suit le titre s'il est ouvert ; un onglet fermé prendra le libellé à la réouverture.
+    local tab; tab="$(mget "$name" .tab)"
+    if [ -n "$tab" ] && [ "$name" != "$COORD" ] && live "$name"; then
+      herdr tab rename "$tab" "$(tab_label "$name")" >/dev/null 2>&1 || echo "orch: onglet Herdr non renommé (il le sera à la réouverture)" >&2
+    fi
+  fi
+  [ "$set_s" = 0 ] || meta_set "$name" 'if $v == "" then del(.summary) else .summary=$v end' --arg v "$SUMMARY"
+  [ "$set_t$set_s" = 00 ] || cmd_index
+  echo "$name : $(mget "$name" '.title // "(sans titre)"')"
+  local s; s="$(mget "$name" .summary)"; [ -z "$s" ] || echo "  $s"
+}
+
 cmd_done() {
   exists "$1" || die "agent inconnu : $1"
   meta_set "$1" '.status="done" | .updated=$t' --arg t "$(now)"; cmd_index; echo "'$1' marqué terminé"
@@ -619,6 +670,8 @@ cmd_init() { # init [dossier] [--name N] [--backend B]
   fi
   ORCH_HOME="$home"; load_project
   cmd_index
+  # Consignes du coordinateur régénérées depuis le gabarit courant (prises en compte à sa prochaine ouverture).
+  if exists "$COORD"; then write_instructions "$COORD"; echo "consignes du coordinateur régénérées : $(agent_dir "$COORD")/AGENTS.md"; fi
   load_backend "$backend"; check_hooks
   if [ -z "${ORCH_QUIET_NEXT:-}" ] && [ "$backend" = claude ] && ! claude_trusted "$root"; then
     echo "rappel : au premier lancement, Claude Code demande de faire confiance au dossier. Lance « claude » une fois dans $root et accepte (ou réponds dans l'onglet coord au premier « orch up »), ou utilise « orch setup »."
@@ -705,7 +758,10 @@ Setup
 
 Dans un projet (ou avec ORCH_HOME)
   orch up [projet] [--resume] [--backend B]         coordinateur (avec projet : nouveau workspace Herdr)
-  orch spawn <nom> [--cwd D] [--backend B] <txt|->  nouvel agent dans un onglet Herdr (cwd : racine du projet)
+  orch spawn <nom> [--title T] [--summary S] [--cwd D] [--backend B] <txt|->
+                                                    nouvel agent dans un onglet Herdr (cwd : racine du projet)
+                                                    --title : 4 mots max, affiché partout ; --summary : 1 à 3 phrases
+  orch title <nom> [titre] [--summary S]            affiche ou change le titre / le résumé d'un agent ("" efface)
   orch send <nom> <txt|->                           message à un agent (rouvre l'onglet si fermé)
   orch focus <nom>                                  bascule sur l'onglet de l'agent
   orch list | topics | status                       index des agents / des sujets / état live
@@ -745,6 +801,7 @@ case "$sub" in
         herdr agent read "$(hname "$1")" --source visible ;;
   reopen) cmd_reopen "${1:?nom}" ;;
   done) cmd_done "${1:?nom}" ;;
+  title) cmd_title "$@" ;;
   import) cmd_import "$@" ;;
   keys) cmd_keys "$@" ;;
   hooks) cmd_hooks "$@" ;;

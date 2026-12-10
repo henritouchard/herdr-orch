@@ -82,6 +82,11 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 #head .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 #head h2 { margin: 0; font-size: 19px; }
 #head .goal { color: var(--muted); margin: 4px 0 8px; max-width: 95ch; }
+#head details.fold { color: var(--muted); margin: 4px 0 8px; max-width: 95ch; }
+#head details.fold summary { cursor: pointer; font-size: 13px; width: fit-content; }
+#head details.fold summary:hover { color: var(--accent); }
+#head details.fold .fold-body { white-space: pre-wrap; margin-top: 4px; max-height: 30vh; overflow: auto; color: var(--text); }
+#head .aname { color: var(--muted); }
 #head .badges { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 13px; }
 #head .actions { margin-left: auto; display: flex; gap: 6px; }
 .tabs { display: flex; gap: 2px; margin-top: 6px; }
@@ -156,7 +161,7 @@ dialog textarea { min-height: 140px; }
   <header><h1>orch view</h1></header>
   <input id="filter" placeholder="Filtrer (noms, sujets)  /" autocomplete="off">
   <div id="tree"></div>
-  <div class="hint"><kbd>j</kbd> <kbd>k</kbd> agent suivant / précédent · <kbd>/</kbd> filtre · <kbd>Ctrl</kbd>+<kbd>Entrée</kbd> envoie</div>
+  <div class="hint"><kbd>j</kbd> <kbd>k</kbd> agent suivant / précédent · <kbd>/</kbd> filtre · <kbd>Ctrl</kbd>+<kbd>Entrée</kbd> envoie · <kbd>Ctrl</kbd>+<kbd>&lt;</kbd> dictée</div>
 </aside>
 <main>
   <div id="head"></div>
@@ -187,6 +192,10 @@ dialog textarea { min-height: 140px; }
     <h3 style="margin-top:0">Nouvel agent</h3>
     <label>Nom (court, minuscules, tirets)</label>
     <input id="spawnName" pattern="[a-z][a-z0-9_\-]{0,18}" required>
+    <label>Titre (4 mots maximum, affiché partout)</label>
+    <input id="spawnTitle" maxlength="60" autocomplete="off">
+    <label>Résumé (facultatif, une à trois phrases, replié par défaut)</label>
+    <input id="spawnSummary" maxlength="400" autocomplete="off">
     <label>Demande</label>
     <textarea id="spawnText" required></textarea>
     <div class="bar" style="display:flex;gap:8px;align-items:center">
@@ -320,7 +329,7 @@ function isOpen(name) { return state.open[name] !== false; }
 function match(p, a) {
   const f = state.filter.toLowerCase();
   if (!f) return true;
-  return [a.name, a.goal, a.title, ...(a.topics || [])].join(" ").toLowerCase().includes(f);
+  return [a.name, a.goal, a.title, a.summary, ...(a.topics || [])].join(" ").toLowerCase().includes(f);
 }
 function renderTree() {
   const t = $("#tree");
@@ -340,8 +349,8 @@ function renderTree() {
         const on = state.sel && state.sel.p === p.name && state.sel.a === a.name;
         return `<a class="agent${on ? " active" : ""}" href="${hrefOf(p.name, a.name)}" data-p="${esc(p.name)}" data-a="${esc(a.name)}">
           <span class="dot ${dotClass(s)}" title="${esc(s)}"></span>
-          <span class="n">${esc(a.name)}</span><span class="s">${esc(s)}</span><span class="ext" data-ext title="Ouvrir dans un nouvel onglet">↗</span>
-          <span class="meta">${esc((a.updated || "").slice(5))} · ${a.sessions} session${a.sessions > 1 ? "s" : ""}${a.imported ? " · importé" : ""}</span>
+          <span class="n" title="${esc(a.summary || a.title || a.name)}">${esc(a.title || a.name)}</span><span class="s">${esc(s)}</span><span class="ext" data-ext title="Ouvrir dans un nouvel onglet">↗</span>
+          <span class="meta">${a.title && a.title !== a.name ? esc(a.name) + " · " : ""}${esc((a.updated || "").slice(5))} · ${a.sessions} session${a.sessions > 1 ? "s" : ""}${a.imported ? " · importé" : ""}</span>
         </a>`; }).join("") : ""}
     </div>`;
   }).join("");
@@ -388,7 +397,7 @@ window.addEventListener("hashchange", () => {
 
 // ---------- panneau principal ----------
 function select(sel, keepView, fromHash) {
-  state.sel = sel; state.mtime = 0; state.agent = null; state.work = null;
+  state.sel = sel; state.mtime = 0; state.agent = null; state.work = null; state.foldOpen = false;
   if (!keepView) state.view = sel.a ? "conv" : "topics";
   if (!fromHash && location.hash !== hrefOf(sel.p, sel.a)) location.hash = hrefOf(sel.p, sel.a);
   document.title = `${sel.a ? sel.a + " · " : ""}${sel.p} · orch`;
@@ -399,11 +408,15 @@ function select(sel, keepView, fromHash) {
   if (sel.a) loadAgent(true); else loadProject();
 }
 
-function headerHtml(title, goal, extra, actions, tabs) {
+// fold : {label, text} affiché replié sous le titre, dépliable au clic (résumé de l'agent).
+function headerHtml(title, goal, extra, actions, tabs, fold) {
   return `<div class="row"><h2>${esc(title)}</h2><div class="badges">${extra}</div><div class="actions">${actions}</div></div>
     ${goal ? `<div class="goal">${esc(goal)}</div>` : ""}
+    ${fold ? `<details class="fold"${state.foldOpen ? " open" : ""}><summary>${esc(fold.label)}</summary><div class="fold-body">${esc(fold.text)}</div></details>` : ""}
     <div class="tabs">${tabs.map(([k, label]) => `<button data-view="${k}" class="${state.view === k ? "on" : ""}">${label}</button>`).join("")}</div>`;
 }
+// « toggle » ne remonte pas : écoute en capture, pour garder l'état déplié d'un rafraîchissement à l'autre.
+$("#head").addEventListener("toggle", e => { if (e.target.matches("details.fold")) state.foldOpen = e.target.open; }, true);
 $("#head").addEventListener("click", e => {
   const b = e.target.closest("button");
   if (!b) return;
@@ -491,10 +504,13 @@ function renderAgent(scrollBottom) {
   const m = d.meta || {};
   $("#reply").hidden = false;
   $("#text").placeholder = `Répondre à ${d.name}…  (Ctrl+Entrée)`;
-  $("#head").innerHTML = headerHtml(m.title && m.title !== d.name ? `${d.name} · ${m.title}` : d.name, m.goal,
-    `<span id="badges"></span><span>${esc(m.backend || "")}</span>${m.imported ? "<span>importé</span>" : ""}`,
+  // Titre donné au lancement, sinon le nom. Avec un titre, le détail (résumé, à défaut la demande) est replié.
+  const titled = !!m.title && m.title !== d.name;
+  const fold = m.summary ? { label: "Résumé de la tâche", text: m.summary } : titled && m.goal ? { label: "Demande initiale", text: m.goal } : null;
+  $("#head").innerHTML = headerHtml(titled ? m.title : d.name, fold ? "" : m.goal,
+    `${titled ? `<span class="aname mono">${esc(d.name)}</span>` : ""}<span id="badges"></span><span>${esc(m.backend || "")}</span>${m.imported ? "<span>importé</span>" : ""}`,
     `<button data-act="reopen" class="primary">Rouvrir</button><button data-act="live">Écran live</button><button data-act="newtab" title="Ouvrir cet agent dans un nouvel onglet du navigateur">↗ Onglet</button><button data-act="focus" class="link" title="Bascule sur son onglet Herdr">ouvrir dans le terminal</button>`,
-    [["conv", "Conversation"], ["summary", "Résumé"]]);
+    [["conv", "Conversation"], ["summary", "Résumé"]], fold);
   renderBadges(d);
   const body = $("#body");
   const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
@@ -645,15 +661,88 @@ $("#spawnForm").addEventListener("submit", async e => {
   if (e.submitter && e.submitter.value === "cancel") return;
   e.preventDefault();
   const name = $("#spawnName").value.trim(), text = $("#spawnText").value.trim(), st = $("#spawnStatus");
+  const title = $("#spawnTitle").value.trim(), summary = $("#spawnSummary").value.trim();
+  if (title.split(/\s+/).length > 4) { st.className = "err"; st.textContent = "Titre : 4 mots maximum."; return; }
   if (!name || !text) return;
   $("#spawnGo").disabled = true; st.className = ""; st.textContent = "Lancement…";
   try {
-    const r = await api("/api/spawn", { p: state.sel.p, a: name, text });
+    const r = await api("/api/spawn", { p: state.sel.p, a: name, text, title, summary });
     if (!r.ok) { st.className = "err"; st.textContent = r.message; }
-    else { $("#spawn").close(); $("#spawnName").value = ""; $("#spawnText").value = ""; await loadProjects(); select({ p: state.sel.p, a: name }); }
+    else { $("#spawn").close(); $("#spawnName").value = ""; $("#spawnText").value = ""; $("#spawnTitle").value = ""; $("#spawnSummary").value = ""; await loadProjects(); select({ p: state.sel.p, a: name }); }
   } catch (err) { st.className = "err"; st.textContent = err.message; }
   $("#spawnGo").disabled = false;
 });
+
+// ---------- dictée (Ctrl+<) ----------
+// La dictée est celle de Claude Code (/voice) dans l'onglet Herdr de l'agent : le serveur y maintient la
+// barre d'espace, on recopie ici le texte qui s'y écrit, puis le serveur le retire du prompt de l'onglet.
+// Appui maintenu : on parle tant qu'on tient. Appui bref : la dictée reste ouverte jusqu'au prochain Ctrl+<.
+const dict = { on: false, busy: false, held: false, t0: 0, timer: 0, el: null, st: null, base: "", pre: "", post: "", p: "", a: "" };
+function dictStatus(cls, msg) { if (dict.st) { dict.st.className = (dict.base + " " + cls).trim(); dict.st.textContent = msg; } }
+function dictShow(text) {
+  const sep = text && dict.pre && !/\s$/.test(dict.pre) ? " " : "";
+  dict.el.value = dict.pre + sep + text + dict.post;
+  const at = (dict.pre + sep + text).length;
+  dict.el.setSelectionRange(at, at);
+}
+function dictEnd() { dict.on = false; clearInterval(dict.timer); }
+async function dictStart() {
+  if (dict.on || dict.busy || !state.sel) return;
+  const spawn = $("#spawn").open;
+  const el = spawn ? $("#spawnText") : $("#text");
+  if (!spawn && !state.sel.a) return;                 // vue projet : pas de zone de réponse
+  el.focus();
+  Object.assign(dict, { el, st: spawn ? $("#spawnStatus") : $("#status"), base: spawn ? "" : "grow",
+    p: state.sel.p, a: spawn ? "coord" : state.sel.a, t0: Date.now(), held: true,
+    pre: el.value.slice(0, el.selectionStart), post: el.value.slice(el.selectionEnd) });
+  dict.busy = true;
+  try {
+    await api("/api/dictate", { p: dict.p, a: dict.a, action: "start" });
+    dict.on = true;
+    dictStatus("", "● Dictée : continue d'appuyer…");
+    dict.timer = setInterval(dictPoll, 300);
+  } catch (err) { dictStatus("err", "Dictée : " + err.message); }
+  dict.busy = false;
+  if (dict.on && dict.release) dictStop();             // touche relâchée pendant le démarrage
+  dict.release = false;
+}
+async function dictPoll() {
+  if (!dict.on || dict.busy) return;
+  try {
+    const r = await api(`/api/dictate?p=${encodeURIComponent(dict.p)}&a=${encodeURIComponent(dict.a)}`);
+    if (!dict.on || dict.busy) return;
+    if (!r.on) { dictEnd(); dictShow(r.text || ""); dictStatus("", r.stopped ? "Dictée arrêtée : " + r.stopped : ""); return; }
+    dictShow(r.text || "");
+    dictStatus(r.listening ? "err" : "", r.listening ? "● À l'écoute… relâche (ou Ctrl+<) pour terminer, Échap pour annuler" : "● Dictée : démarrage…");
+  } catch (err) { dictEnd(); dictShow(""); dictStatus("err", "Dictée : " + err.message); }
+}
+async function dictStop(cancel = false) {
+  if (!dict.on || dict.busy) return;
+  dict.busy = true; clearInterval(dict.timer);
+  dictStatus("", cancel ? "Annulation…" : "Transcription…");
+  try {
+    const r = await api("/api/dictate", { p: dict.p, a: dict.a, action: cancel ? "cancel" : "stop" });
+    dictShow(r.text || "");
+    dictStatus("", cancel ? "Dictée annulée" : r.text ? "" : "Rien entendu");
+  } catch (err) { dictShow(""); dictStatus("err", "Dictée : " + err.message); }
+  dictEnd(); dict.busy = false;
+}
+const isDictKey = e => e.code === "IntlBackslash" || e.key === "<" || e.key === ">";
+document.addEventListener("keydown", e => {
+  // Touche physique « < » d'un clavier AZERTY (à gauche du W) ; e.key couvre les dispositions où le code diffère.
+  if (e.ctrlKey && !e.altKey && !e.metaKey && isDictKey(e)) {
+    e.preventDefault(); e.stopPropagation();
+    if (e.repeat) return;
+    if (dict.on) dictStop(); else dictStart();
+  } else if (e.key === "Escape" && (dict.on || dict.busy)) { e.preventDefault(); e.stopPropagation(); dictStop(true); }
+}, true);
+document.addEventListener("keyup", e => {
+  if (!(isDictKey(e) || e.key === "Control") || !dict.held) return;
+  dict.held = false;
+  if (Date.now() - dict.t0 < 500) return;              // appui bref : la dictée reste ouverte
+  if (dict.busy && !dict.on) dict.release = true; else dictStop();
+}, true);
+window.addEventListener("blur", () => { if (dict.on) dictStop(); });
 
 // ---------- clavier ----------
 document.addEventListener("keydown", e => {

@@ -71,6 +71,20 @@ orch projects          # liste des projets
 
 Ensuite tu parles au coordinateur. Il crée un agent par nouvelle tâche (`orch spawn`) dans un onglet en arrière-plan, renvoie vers un agent existant quand ta demande prolonge une tâche (`orch send`), et fait les récaps depuis `summary.md`. Tu peux aller dans l'onglet d'un agent quand tu veux (`orch focus <nom>`) et lui parler directement.
 
+**Titre et résumé d'un agent**
+
+Le nom d'un agent (`export-csv`) sert aux commandes ; son titre est ce que tu lis. Le coordinateur donne à chaque agent un titre de 4 mots maximum, et au besoin un résumé d'une à trois phrases :
+
+```bash
+orch spawn export-csv --title "Export CSV factures" --summary "Ajoute l'export CSV à la page Factures. Fini quand le test passe." - <<'EOF' ... EOF
+orch title export-csv "Export CSV clients"            # corriger le titre après coup
+orch title export-csv --summary "Nouveau résumé."     # ou seulement le résumé ("" efface)
+orch title export-csv                                 # afficher
+```
+
+Un titre de plus de 4 mots est refusé (rien n'est créé, rien n'est tronqué). Le titre apparaît dans l'onglet Herdr, dans `orch list` / `index.md` (colonne « titre »), `orch status`, et dans `orch view` (liste et en-tête, avec le résumé replié, dépliable au clic). Un agent sans titre est affiché sous son nom. `orch send`, `orch focus`... prennent toujours le nom.
+
+Projet déjà initialisé : les consignes du coordinateur (`coord/AGENTS.md`) sont régénérées depuis le gabarit à chaque ouverture de son onglet (`orch up`) et par `orch init`. Un coordinateur déjà ouvert garde les anciennes jusqu'à sa réouverture : ferme son onglet puis `orch up --resume`.
 
 **Lire et répondre dans le navigateur : `orch view`**
 
@@ -85,6 +99,7 @@ Interface web locale (Python 3 stdlib, aucune dépendance, écoute seulement sur
 - à droite, la conversation rendue en Markdown (tes messages en bulles, les réponses en texte), le résumé, et au niveau du projet les sujets et l'historique ; tout se rafraîchit seul ;
 - sous ton dernier message, tant que l'agent travaille, un bloc « travaille… » montre son activité en direct (texte intermédiaire, outils en cours ● / réussis ✓ / en erreur ✗, dépliables pour voir la commande et le résultat) ; il disparaît quand la réponse est journalisée. Backend claude : lu dans le transcript de la session (`~/.claude/projects/*/<session>.jsonl`) ; autres backends : fin de l'écran de l'onglet ;
 - une zone de réponse en bas (`Ctrl`+`Entrée`) qui passe par `orch send`, et « Nouvel agent » au niveau du projet (`orch spawn`) ;
+- `Ctrl`+`<` (la touche à gauche du W en AZERTY) dicte dans la zone de réponse avec la dictée de Claude Code (`/voice`) : maintenu, on parle tant qu'on tient ; appui bref, la dictée reste ouverte jusqu'au prochain `Ctrl`+`<` ; `Échap` annule. Le texte s'affiche en direct. orch ne parle pas lui-même au service de transcription : il simule la barre d'espace maintenue dans l'onglet Herdr de l'agent, recopie ce qui s'écrit dans son prompt, puis l'en retire. Il faut donc un agent Claude Code à l'onglet ouvert, non bloqué, avec `/voice` activé en mode hold et la touche par défaut (dans « Nouvel agent », c'est l'onglet du coordinateur qui sert) ;
 - chaque agent a son URL (`http://127.0.0.1:7700/#/<projet>/<agent>`) : clic-milieu ou ↗ pour l'ouvrir dans un onglet du navigateur, retour / avant fonctionnent ;
 - quand un agent est bloqué (question à choix, permission, confiance de dossier), un encadré montre son écran et des touches (↑ ↓ Entrée Échap Tab 1 2 3 y n, ou une réponse libre) pour répondre sans aller dans le terminal. En ligne de commande : `orch keys <agent> down enter`.
 
@@ -97,7 +112,8 @@ Interface web locale (Python 3 stdlib, aucune dépendance, écoute seulement sur
 | `orch init [dossier] [--name N] [--backend B]` | initialise un projet |
 | `orch projects` | projets enregistrés |
 | `orch up [projet] [--resume] [--backend B]` | coordinateur du projet |
-| `orch spawn <nom> [--cwd D] [--backend B] <txt\|->` | nouvel agent dans un nouvel onglet (cwd : racine du projet) |
+| `orch spawn <nom> [--title T] [--summary S] [--cwd D] [--backend B] <txt\|->` | nouvel agent dans un nouvel onglet (cwd : racine du projet), avec son titre (4 mots max) et son résumé |
+| `orch title <nom> [titre] [--summary S]` | affiche ou change le titre / le résumé d'un agent (`""` efface) |
 | `orch send <nom> <txt\|->` | message à un agent (rouvre l'onglet s'il a été fermé) |
 | `orch new <nom> [txt]` | même agent, nouvelle session (contexte vierge) |
 | `orch focus <nom>` | aller sur l'onglet |
@@ -112,12 +128,12 @@ Interface web locale (Python 3 stdlib, aucune dépendance, écoute seulement sur
 
 ```
 config.json                      nom, racine, backend par défaut
-index.md                         tableau des agents : backend, statut, nb de sessions, but
+index.md                         tableau des agents : titre, backend, statut, nb de sessions, but
 topics.md                        index des sujets, par agent, avec lien vers la dernière session
 coord/                           le coordinateur, journalisé comme un agent
 agents/<nom>/
   AGENTS.md                      consignes de l'agent
-  meta.json                      backend, session courante, onglet, statut, liste des sessions
+  meta.json                      backend, session courante, onglet, statut, liste des sessions, titre, résumé
   prompt.md                      demande initiale
   summary.md                     But / Sujets / Fait / En cours, tenu à jour par l'agent
   sessions/<date>_<id8>.md       un fichier par session : chaque prompt et réponse

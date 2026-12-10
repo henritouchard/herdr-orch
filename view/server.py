@@ -10,6 +10,8 @@ import os
 import re
 import subprocess
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -30,6 +32,142 @@ class ApiError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+# --- dictée ---------------------------------------------------------------------
+# La dictée est celle de Claude Code (/voice) dans l'onglet Herdr de l'agent : on y simule la barre
+# d'espace maintenue (mode « hold », détecté par la répétition rapide de la touche), on lit le texte
+# qui s'écrit dans son prompt, puis on l'en retire pour le rendre à l'interface.
+
+DICT = {}                 # (projet, agent) -> session de dictée en cours
+DICT_LOCK = threading.Lock()
+DICT_MAX = 180            # secondes : durée maximale d'une dictée
+DICT_BEAT = 4             # secondes sans nouvelles de la page avant d'arrêter
+DICT_WARMUP = 3           # secondes laissées à Claude Code pour afficher « listening… »
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+DIM_RE = re.compile(r"\x1b\[2m.*?\x1b\[0m")   # texte d'invite quand le prompt est vide
+
+
+def herdr_json(*args, timeout=5):
+    try:
+        r = subprocess.run(["herdr", *args], capture_output=True, text=True, timeout=timeout)
+        return json.loads(r.stdout).get("result", {}) if r.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def pane_keys(pane, *keys):
+    try:
+        subprocess.run(["herdr", "pane", "send-keys", pane, *keys], capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def pane_prompt(pane):
+    """(texte du prompt de Claude Code, à l'écoute ?) lus sur l'écran de l'onglet."""
+    try:
+        r = subprocess.run(["herdr", "pane", "read", pane, "--source", "visible", "--format", "ansi"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, False
+    if r.returncode != 0:
+        return None, False
+    lines = [ANSI_RE.sub("", DIM_RE.sub("", l)).rstrip() for l in r.stdout.replace("\r", "").split("\n")]
+    rules = [i for i, l in enumerate(lines) if l.startswith("────")]
+    if len(rules) < 2:
+        return None, False
+    top, bottom = rules[-2], rules[-1]
+    box = lines[top + 1:bottom]
+    if not box or not box[0].startswith("❯"):
+        return None, False
+    parts = [box[0][1:].lstrip("\u00a0 ")] + [l.strip() for l in box[1:]]
+    text = " ".join(x for x in parts if x)
+    listening = any("listening…" in l or "keep holding" in l for l in lines[max(0, top - 3):top])
+    return text, listening
+
+
+def dict_delta(sess, cur):
+    pre = sess["pre"]
+    if cur is None:
+        return ""
+    return cur[len(pre):] if cur.startswith(pre) else cur
+
+
+def dict_hold(sess):
+    """Barre d'espace « maintenue » : une frappe toutes les 30 ms tant que la dictée dure."""
+    t0 = time.time()
+    while not sess["stop"].is_set():
+        now = time.time()
+        if now - t0 > DICT_MAX or now - sess["beat"] > DICT_BEAT:
+            break
+        pane_keys(sess["pane"], "space")
+        sess["sent"] += 1
+        time.sleep(0.03)
+    sess["released"] = time.time()
+
+
+def dict_start(p, a):
+    key = (p, a)
+    with DICT_LOCK:
+        if key in DICT:
+            DICT[key]["beat"] = time.time()
+            return {"ok": True, "on": True}
+        info = herdr_json("agent", "get", f"{p}-{a}").get("agent") or {}
+        pane = info.get("pane_id")
+        if not pane:
+            raise ApiError(409, f"l'onglet de « {a} » est fermé : la dictée passe par son Claude Code")
+        if info.get("agent") != "claude":
+            raise ApiError(409, "la dictée /voice n'existe que pour les agents Claude Code")
+        if info.get("agent_status") == "blocked":
+            raise ApiError(409, "l'agent attend une réponse (encadré rouge) : dictée impossible pour l'instant")
+        pre, _ = pane_prompt(pane)
+        if pre is None:
+            raise ApiError(409, "prompt de Claude Code introuvable sur l'écran de l'onglet")
+        sess = {"pane": pane, "pre": pre, "stop": threading.Event(), "sent": 0, "heard": False,
+                "start": time.time(), "beat": time.time(), "released": None}
+        sess["thread"] = threading.Thread(target=dict_hold, args=(sess,), daemon=True)
+        DICT[key] = sess
+        sess["thread"].start()
+    return {"ok": True, "on": True}
+
+
+def dict_finish(p, a, keep=True):
+    """Relâche la touche, attend le texte final, le retire du prompt de l'onglet et le renvoie."""
+    with DICT_LOCK:
+        sess = DICT.pop((p, a), None)
+    if not sess:
+        return {"ok": True, "on": False, "text": ""}
+    sess["stop"].set()
+    sess["thread"].join(timeout=5)
+    last, text, end = None, None, time.time() + 8
+    while time.time() < end:      # le texte grisé devient définitif peu après le relâchement
+        time.sleep(0.25)
+        cur, listening = pane_prompt(sess["pane"])
+        if cur is not None and not listening and cur == last:
+            text = cur
+            break
+        last = cur
+    delta = dict_delta(sess, text if text is not None else last)
+    n = len(delta)
+    while n > 0:                  # on rend le prompt de l'onglet tel qu'il était
+        pane_keys(sess["pane"], *(["backspace"] * min(n, 200)))
+        n -= 200
+    return {"ok": True, "on": False, "text": delta.strip() if keep else ""}
+
+
+def dict_state(p, a):
+    sess = DICT.get((p, a))
+    if not sess:
+        return {"on": False}
+    sess["beat"] = time.time()
+    if sess["released"]:          # arrêt de sécurité (durée maximale, page fermée)
+        return dict(dict_finish(p, a), stopped="durée maximale atteinte")
+    cur, listening = pane_prompt(sess["pane"])
+    sess["heard"] = sess["heard"] or listening
+    if not sess["heard"] and time.time() - sess["start"] > DICT_WARMUP:
+        dict_finish(p, a, keep=False)
+        raise ApiError(409, "la dictée de Claude Code n'a pas démarré dans l'onglet (vérifie /voice, mode hold)")
+    return {"on": True, "listening": listening, "text": dict_delta(sess, cur).strip()}
 
 
 # --- lecture de l'état -----------------------------------------------------------
@@ -121,6 +259,7 @@ def agent_entry(home, d, live, proj):
         "updated": m.get("updated", ""),
         "goal": m.get("goal", ""),
         "title": m.get("title", ""),
+        "summary": m.get("summary", ""),
         "backend": m.get("backend", ""),
         "imported": bool(m.get("imported")),
         "sessions": len(sessions),
@@ -398,6 +537,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, self.api_agent(q.get("p"), q.get("a"), q.get("since")))
             if u.path == "/api/live":
                 return self.send_json(200, self.api_live(q.get("p"), q.get("a")))
+            if u.path == "/api/dictate":
+                _, home = project_home(q.get("p")); agent_dir(home, q.get("a"))
+                return self.send_json(200, dict_state(q.get("p"), q.get("a")))
             if u.path == "/api/activity":
                 return self.send_json(200, self.api_activity(q.get("p"), q.get("a"), q.get("sig")))
             return self.send_json(404, {"error": "introuvable"})
@@ -428,6 +570,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
                     raise ApiError(400, "message vide ou trop long")
                 return self.send_json(200, run_orch(root, home, ["send", a, "-"], stdin=text, project=p))
+            if path == "/api/dictate":
+                a, action = data.get("a"), data.get("action")
+                agent_dir(home, a)
+                if action == "start":
+                    return self.send_json(200, dict_start(p, a))
+                if action in ("stop", "cancel"):
+                    return self.send_json(200, dict_finish(p, a, keep=action == "stop"))
+                raise ApiError(400, "action invalide")
             if path == "/api/focus":
                 a = data.get("a"); agent_dir(home, a)
                 return self.send_json(200, run_orch(root, home, ["focus", a], timeout=15))
@@ -442,7 +592,15 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(400, "nom d'agent invalide ([a-z][a-z0-9_-], 19 caractères max)")
                 if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT:
                     raise ApiError(400, "demande vide ou trop longue")
-                return self.send_json(200, run_orch(root, home, ["spawn", a, "-"], stdin=text, project=p))
+                # Titre (4 mots max) et résumé : validés par orch, qui refuse sans rien créer.
+                opts = []
+                for k in ("title", "summary"):
+                    v = data.get(k) or ""
+                    if not isinstance(v, str) or len(v) > 1000:
+                        raise ApiError(400, f"{k} invalide")
+                    if v.strip():
+                        opts += [f"--{k}", v.strip()]
+                return self.send_json(200, run_orch(root, home, ["spawn", a, *opts, "-"], stdin=text, project=p))
             if path == "/api/keys":
                 a = data.get("a"); agent_dir(home, a)
                 keys, text = data.get("keys") or [], data.get("text") or ""
@@ -525,12 +683,31 @@ class Handler(BaseHTTPRequestHandler):
         return {"source": "screen", "screen": read_screen(p, a) or ""}
 
 
+def reload_on_change():
+    """Relance le serveur quand server.py change : sinon la page (relue à chaque requête) parle à un vieux serveur."""
+    me = Path(__file__).resolve()
+    seen = me.stat().st_mtime
+    while True:
+        time.sleep(2)
+        try:
+            m = me.stat().st_mtime
+            if m == seen:
+                continue
+            seen = m
+            compile(me.read_text(), str(me), "exec")  # un fichier en cours d'édition ne remplace pas le serveur
+        except (OSError, SyntaxError, ValueError):
+            continue
+        print("orch view : server.py a changé, relance", flush=True)
+        os.execv(sys.executable, [sys.executable, str(me), *sys.argv[1:]])
+
+
 def main():
     ap = argparse.ArgumentParser(description="orch view")
     ap.add_argument("--port", type=int, default=7700)
     args = ap.parse_args()
     srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     print(f"orch view : http://127.0.0.1:{args.port}", flush=True)
+    threading.Thread(target=reload_on_change, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
