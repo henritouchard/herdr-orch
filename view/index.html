@@ -115,6 +115,26 @@ main { display: flex; flex-direction: column; min-width: 0; min-height: 0; heigh
 .tok-k { color: #a24dc8; } .tok-s { color: #3a8a3f; } .tok-c { color: var(--muted); font-style: italic; } .tok-n { color: #c26a1b; }
 @media (prefers-color-scheme: dark) { .tok-k { color: #c792ea; } .tok-s { color: #9ece6a; } .tok-n { color: #ff9e64; } }
 
+/* activité en direct, sous le dernier prompt */
+#work { margin: 12px 0; border-left: 2px solid var(--working); padding: 2px 0 2px 14px; }
+#work:empty { display: none; }
+#work.paused { border-left-color: var(--done); } #work.blocked { border-left-color: var(--blocked); }
+.work-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.work-text { margin: 6px 0; }
+.work-think { margin: 6px 0; color: var(--muted); font-style: italic; white-space: pre-wrap; font-size: 13px; }
+.tool { margin: 2px 0; }
+.tool summary { display: flex; align-items: baseline; gap: 8px; cursor: pointer; list-style: none; padding: 1px 4px; border-radius: 5px; }
+.tool summary::-webkit-details-marker { display: none; }
+.tool summary:hover { background: var(--sel); }
+.tool .st { width: 12px; text-align: center; color: var(--idle); flex: none; }
+.tool.err .st { color: var(--blocked); }
+.tool.run .st { color: var(--working); animation: pulse 1.2s infinite; }
+.tool .tn { font-weight: 600; font-size: 13px; flex: none; }
+.tool summary code { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.tool pre { background: var(--code); border-radius: 8px; padding: 8px 12px; margin: 4px 0 6px 20px; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.tool pre.out { color: var(--muted); }
+#work pre.screen { background: #0f1012; color: #d7d7d2; border-radius: 8px; padding: 10px 14px; max-height: 50vh; overflow: auto; white-space: pre-wrap; margin: 4px 0; }
+
 /* réponse */
 #reply { border-top: 1px solid var(--line); background: var(--panel); padding: 10px 28px 14px; }
 #reply .col { display: flex; flex-direction: column; gap: 6px; }
@@ -273,7 +293,7 @@ function md(src) {
 // ---------- état ----------
 const $ = s => document.querySelector(s);
 const state = { projects: [], open: JSON.parse(localStorage.getItem("orch.open") || "{}"),
-  sel: null, view: "conv", agent: null, project: null, mtime: 0, filter: "" };
+  sel: null, view: "conv", agent: null, project: null, mtime: 0, filter: "", work: null };
 // sel : {p, a} pour un agent, {p} pour la vue projet.
 
 async function api(path, body) {
@@ -368,7 +388,7 @@ window.addEventListener("hashchange", () => {
 
 // ---------- panneau principal ----------
 function select(sel, keepView, fromHash) {
-  state.sel = sel; state.mtime = 0; state.agent = null;
+  state.sel = sel; state.mtime = 0; state.agent = null; state.work = null;
   if (!keepView) state.view = sel.a ? "conv" : "topics";
   if (!fromHash && location.hash !== hrefOf(sel.p, sel.a)) location.hash = hrefOf(sel.p, sel.a);
   document.title = `${sel.a ? sel.a + " · " : ""}${sel.p} · orch`;
@@ -422,7 +442,7 @@ async function loadAgent(first) {
   try { d = await api(`/api/agent?p=${encodeURIComponent(p)}&a=${encodeURIComponent(a)}${since}`); }
   catch (e) { if (first) $("#body").innerHTML = `<div class="empty err">${esc(e.message)}</div>`; return; }
   if (!state.sel || state.sel.a !== a || state.sel.p !== p) return;
-  if (d.unchanged) { if (state.agent) { state.agent.live = d.live; state.agent.status = d.status; renderBadges(state.agent); } return; }
+  if (d.unchanged) { if (state.agent) { state.agent.live = d.live; state.agent.status = d.status; renderBadges(state.agent); renderWork(); } return; }
   state.mtime = d.mtime; state.agent = d;
   renderAgent(first);
 }
@@ -491,8 +511,76 @@ function renderAgent(scrollBottom) {
     }
   }
   if (!d.sessions.length) html.push(`<div class="empty">Pas encore d'échange journalisé.${d.prompt ? "" : ""}</div>`);
+  html.push('<div id="work"></div>');
   body.innerHTML = `<div class="col">${html.join("")}</div>`;
+  renderWork();
   if (scrollBottom || atBottom) body.scrollTop = body.scrollHeight;
+  refreshWork();
+}
+
+// ---------- activité en direct ----------
+// Bloc sous le dernier prompt tant que l'agent tourne ou qu'un prompt reste sans réponse journalisée.
+function lastEntry() {
+  const d = state.agent, s = d && d.sessions[d.sessions.length - 1];
+  return s && s.entries[s.entries.length - 1];
+}
+function workState() {
+  const d = state.agent;
+  if (!d || !d.live || state.view !== "conv" || !state.sel || !state.sel.a) return null;
+  if (d.live === "working") return "working";
+  const e = lastEntry();
+  if (!e || e.role !== "user") return null;
+  return d.live === "blocked" ? "blocked" : "paused";
+}
+// La réponse finale vient d'être journalisée mais Herdr dit encore « working » : rien à montrer en double.
+function workDone(w) {
+  const e = lastEntry();
+  if (!w || !w.items || !e || e.role !== "agent") return false;
+  const t = w.items[w.items.length - 1];
+  return !t || (t.k === "text" && t.text.trim() === e.text.trim());
+}
+function elapsed(iso) {
+  const t = Math.floor((Date.now() - Date.parse(iso)) / 1000);
+  if (!(t >= 0)) return "";
+  return t < 60 ? `${t} s` : `${Math.floor(t / 60)} min ${String(t % 60).padStart(2, "0")} s`;
+}
+function renderWork() {
+  const el = $("#work"); if (!el) return;
+  const st = workState(), w = state.work;
+  if (!st) { el.innerHTML = ""; el.className = ""; state.work = null; return; }
+  if (workDone(w)) { el.innerHTML = ""; el.className = ""; return; }
+  const body = $("#body"), atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 60;
+  const open = new Set([...el.querySelectorAll("details[open]")].map(x => x.dataset.id));
+  const label = { working: "travaille…", blocked: "attend une réponse (encadré rouge en haut)", paused: "à l'arrêt, sans réponse journalisée" }[st];
+  const html = [`<div class="work-head"><span class="dot ${st === "paused" ? "" : st}"></span><span>${esc(state.agent.name)} ${label}</span>${w && w.started && st === "working" ? `<span>· ${elapsed(w.started)}</span>` : ""}${w && w.skipped ? "<span>· début du tour masqué</span>" : ""}</div>`];
+  if (w && w.source === "screen") {
+    // Pas de transcript lisible pour ce backend : fin de l'écran de l'onglet.
+    if (w.screen.trim()) html.push(`<pre class="screen mono">${esc(tidy(w.screen).replace(/\n{3,}/g, "\n\n").split("\n").slice(-40).join("\n"))}</pre>`);
+  } else if (w) {
+    for (const it of w.items) {
+      if (it.k === "text") html.push(`<div class="work-text md">${md(it.text)}</div>`);
+      else if (it.k === "think") html.push(`<div class="work-think">${esc(it.text)}</div>`);
+      else html.push(`<details class="tool ${it.state}" data-id="${esc(it.id)}"${open.has(it.id) ? " open" : ""}>
+        <summary><span class="st">${{ run: "●", ok: "✓", err: "✗" }[it.state]}</span><span class="tn">${esc(it.name)}</span><code>${esc(it.brief)}</code></summary>
+        ${it.input ? `<pre class="mono">${esc(it.input)}</pre>` : ""}${it.result ? `<pre class="mono out">${esc(it.result)}</pre>` : ""}</details>`);
+    }
+  }
+  el.className = st;
+  el.innerHTML = html.join("");
+  const sc = el.querySelector("pre.screen"); if (sc) sc.scrollTop = sc.scrollHeight;
+  if (atBottom) body.scrollTop = body.scrollHeight;
+}
+let workBusy = false;
+async function refreshWork() {
+  if (workBusy || !workState()) return;
+  const { p, a } = state.sel, w = state.work;
+  workBusy = true;
+  try {
+    const d = await api(`/api/activity?p=${encodeURIComponent(p)}&a=${encodeURIComponent(a)}${w && w.sig ? "&sig=" + encodeURIComponent(w.sig) : ""}`);
+    if (state.sel && state.sel.p === p && state.sel.a === a && !d.unchanged) state.work = d;
+  } catch (_) {}
+  workBusy = false;
+  renderWork();
 }
 
 async function toggleLive() {
@@ -592,6 +680,7 @@ document.addEventListener("keydown", e => {
     loadProjects();
     if (state.sel && state.sel.a) { loadAgent(false); refreshLive(); refreshUnblock(); }
   }, 2000);
+  setInterval(() => { if (!document.hidden) refreshWork(); }, 1000);
 })();
 </script>
 </body>

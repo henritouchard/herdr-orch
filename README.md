@@ -83,6 +83,7 @@ Interface web locale (Python 3 stdlib, aucune dépendance, écoute seulement sur
 
 - à gauche, tous les projets et leurs agents avec leur état (pastille verte idle, orange working, rouge blocked, grise done ou fermé) ; `j` / `k` pour passer d'un agent à l'autre, `/` pour filtrer par nom ou sujet ;
 - à droite, la conversation rendue en Markdown (tes messages en bulles, les réponses en texte), le résumé, et au niveau du projet les sujets et l'historique ; tout se rafraîchit seul ;
+- sous ton dernier message, tant que l'agent travaille, un bloc « travaille… » montre son activité en direct (texte intermédiaire, outils en cours ● / réussis ✓ / en erreur ✗, dépliables pour voir la commande et le résultat) ; il disparaît quand la réponse est journalisée. Backend claude : lu dans le transcript de la session (`~/.claude/projects/*/<session>.jsonl`) ; autres backends : fin de l'écran de l'onglet ;
 - une zone de réponse en bas (`Ctrl`+`Entrée`) qui passe par `orch send`, et « Nouvel agent » au niveau du projet (`orch spawn`) ;
 - chaque agent a son URL (`http://127.0.0.1:7700/#/<projet>/<agent>`) : clic-milieu ou ↗ pour l'ouvrir dans un onglet du navigateur, retour / avant fonctionnent ;
 - quand un agent est bloqué (question à choix, permission, confiance de dossier), un encadré montre son écran et des touches (↑ ↓ Entrée Échap Tab 1 2 3 y n, ou une réponse libre) pour répondre sans aller dans le terminal. En ligne de commande : `orch keys <agent> down enter`.

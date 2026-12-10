@@ -177,6 +177,143 @@ def dir_mtime(d):
     return max((p.stat().st_mtime for p in paths if p.exists()), default=0)
 
 
+# --- activité en direct ----------------------------------------------------------------
+# Source : le transcript JSONL que Claude Code écrit au fil de l'eau (texte intermédiaire,
+# appels d'outils, résultats). Lu par la fin, depuis le dernier début de tour. Les autres
+# backends n'ont pas de lecteur de transcript : repli sur l'écran de l'onglet Herdr.
+
+SID_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+ACT_CACHE = {}  # chemin du transcript -> (signature, activité)
+ACT_ITEMS = 150
+ACT_TAIL, ACT_TAIL_MAX = 256 * 1024, 16 * 1024 * 1024
+
+
+def claude_transcript(sid):
+    if not isinstance(sid, str) or not SID_RE.match(sid):
+        return None
+    try:
+        hits = [(f.stat().st_mtime, f) for f in (CLAUDE_DIR / "projects").glob(f"*/{sid}.jsonl")]
+    except OSError:
+        return None
+    return max(hits)[1] if hits else None
+
+
+def clip(s, n):
+    """Garde le début et la fin d'un texte trop long."""
+    if not isinstance(s, str):
+        s = json.dumps(s, ensure_ascii=False, indent=1)
+    if len(s) <= n:
+        return s
+    return f"{s[:n // 2]}\n… ({len(s) - n} caractères coupés) …\n{s[-n // 2:]}"
+
+
+def is_turn_start(o):
+    """Vrai prompt (pas un résultat d'outil) ou fin du tour précédent."""
+    if o.get("type") == "system":
+        return o.get("subtype") == "turn_duration"
+    if o.get("type") != "user" or o.get("isMeta"):
+        return False
+    c = (o.get("message") or {}).get("content")
+    return isinstance(c, str) or (isinstance(c, list) and any(isinstance(x, dict) and x.get("type") == "text" for x in c))
+
+
+def transcript_turn(path, size):
+    """Enregistrements du tour en cours : (début du tour, suite, tronqué)."""
+    n = ACT_TAIL
+    while True:
+        start = max(0, size - n)
+        with open(path, "rb") as f:
+            f.seek(start)
+            lines = f.read(size - start).split(b"\n")
+        if start > 0:
+            lines = lines[1:]  # première ligne incomplète
+        recs = []
+        for raw in lines:
+            if not any(t in raw for t in (b'"type":"user"', b'"type":"assistant"', b'"type":"system"')):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(o, dict) and o.get("type") in ("user", "assistant", "system") and not o.get("isSidechain"):
+                recs.append(o)
+        i = next((i for i in range(len(recs) - 1, -1, -1) if is_turn_start(recs[i])), None)
+        if i is not None:
+            return recs[i], recs[i + 1:], False
+        if start == 0 or n >= ACT_TAIL_MAX:
+            return None, recs, start > 0
+        n *= 4
+
+
+def tool_brief(inp):
+    for k in ("command", "file_path", "pattern", "url", "query", "description", "prompt", "skill", "path"):
+        v = inp.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip().split("\n")[0][:300]
+    return json.dumps(inp, ensure_ascii=False)[:300] if inp else ""
+
+
+def result_text(c):
+    if isinstance(c, list):
+        c = "\n".join(x.get("text", "") if x.get("type") == "text" else f"[{x.get('type', '?')}]"
+                      for x in c if isinstance(x, dict))
+    return clip(c if isinstance(c, str) else "", 3000)
+
+
+def transcript_activity(path):
+    st = path.stat()
+    sig = f"{st.st_size}:{st.st_mtime_ns}"
+    hit = ACT_CACHE.get(str(path))
+    if hit and hit[0] == sig:
+        return hit[1]
+    first, recs, truncated = transcript_turn(path, st.st_size)
+    items, tools = [], {}
+    for o in recs:
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list):
+            continue
+        for x in content:
+            if not isinstance(x, dict):
+                continue
+            t = x.get("type")
+            if t == "text" and o["type"] == "assistant" and (x.get("text") or "").strip():
+                items.append({"k": "text", "text": clip(x["text"], 20000)})
+            elif t == "thinking" and (x.get("thinking") or "").strip():
+                items.append({"k": "think", "text": clip(x["thinking"], 4000)})
+            elif t == "tool_use":
+                inp = x.get("input") if isinstance(x.get("input"), dict) else {}
+                cmd = inp.get("command")
+                it = {"k": "tool", "id": str(x.get("id", "")), "name": str(x.get("name", "?")), "state": "run",
+                      "brief": tool_brief(inp), "input": clip(cmd if isinstance(cmd, str) else inp, 3000), "result": ""}
+                tools[it["id"]] = it
+                items.append(it)
+            elif t == "tool_result" and x.get("tool_use_id") in tools:
+                it = tools[x["tool_use_id"]]
+                it["state"] = "err" if x.get("is_error") else "ok"
+                it["result"] = result_text(x.get("content"))
+    act = {"source": "transcript", "sig": sig, "started": (first or {}).get("timestamp", ""),
+           "skipped": max(0, len(items) - ACT_ITEMS) or (1 if truncated else 0), "items": items[-ACT_ITEMS:]}
+    ACT_CACHE[str(path)] = (sig, act)
+    return act
+
+
+def read_screen(p, a):
+    """Écran de l'onglet Herdr, ou None si l'onglet est fermé."""
+    # Un agent bloqué (écran alternatif) ne se lit que par sa partie visible.
+    for args in (["--source", "recent-unwrapped", "--lines", "80"], ["--source", "visible"]):
+        try:
+            r = subprocess.run(["herdr", "agent", "read", f"{p}-{a}", *args],
+                               capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ApiError(502, "herdr ne répond pas")
+        if r.returncode == 0:
+            return r.stdout
+        if "agent_not_idle" not in (r.stdout + r.stderr):
+            break
+    return None
+
+
 # --- actions via la CLI orch ---------------------------------------------------------
 
 def run_orch(root, home, args, stdin=None, project=None, timeout=180):
@@ -261,6 +398,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, self.api_agent(q.get("p"), q.get("a"), q.get("since")))
             if u.path == "/api/live":
                 return self.send_json(200, self.api_live(q.get("p"), q.get("a")))
+            if u.path == "/api/activity":
+                return self.send_json(200, self.api_activity(q.get("p"), q.get("a"), q.get("sig")))
             return self.send_json(404, {"error": "introuvable"})
         except ApiError as e:
             return self.send_json(e.status, {"error": e.message})
@@ -366,18 +505,24 @@ class Handler(BaseHTTPRequestHandler):
     def api_live(self, p, a):
         root, home = project_home(p)
         agent_dir(home, a)
-        # Un agent bloqué (écran alternatif) ne se lit que par sa partie visible.
-        for args in (["--source", "recent-unwrapped", "--lines", "80"], ["--source", "visible"]):
+        screen = read_screen(p, a)
+        if screen is None:
+            return {"ok": False, "screen": "", "message": "onglet fermé"}
+        return {"ok": True, "screen": screen}
+
+    def api_activity(self, p, a, sig=None):
+        """Activité du tour en cours : transcript structuré (claude), sinon écran de l'onglet."""
+        root, home = project_home(p)
+        meta = read_json(agent_dir(home, a) / "meta.json")
+        if meta.get("backend") == "claude":
             try:
-                r = subprocess.run(["herdr", "agent", "read", f"{p}-{a}", *args],
-                                   capture_output=True, text=True, timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                raise ApiError(502, "herdr ne répond pas")
-            if r.returncode == 0:
-                return {"ok": True, "screen": r.stdout}
-            if "agent_not_idle" not in (r.stdout + r.stderr):
-                break
-        return {"ok": False, "screen": "", "message": "onglet fermé"}
+                path = claude_transcript(meta.get("session_id"))
+                if path:
+                    act = transcript_activity(path)
+                    return {"source": "transcript", "sig": sig, "unchanged": True} if sig == act["sig"] else act
+            except OSError:
+                pass
+        return {"source": "screen", "screen": read_screen(p, a) or ""}
 
 
 def main():
